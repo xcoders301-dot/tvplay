@@ -699,13 +699,14 @@ typedef struct {
     long frames;  /* video.getVideoPlaybackQuality().totalVideoFrames, -1 unknown */
     char hash[96];/* location.hash; halaman watch berisi "watch", beranda "#/" */
     int muted;    /* video.muted: preview thumbnail di beranda = true, -1 unknown */
+    int wt;       /* 1 = elemen YTLR-WATCH ada di layar, 0 = tidak, -1 unknown */
 } pstate;
 
 /* satu roundtrip CDP: visibilitas webview + status player + loop */
 static int read_state(int fd, pstate *s){
     if(!s) return -1;
     memset(s,0,sizeof(*s));
-    s->paused=-1; s->loop=-1; s->rs=-1; s->frames=-1; s->muted=-1;
+    s->paused=-1; s->loop=-1; s->rs=-1; s->frames=-1; s->muted=-1; s->wt=-1;
     const char *expr =
         "(function(){try{"
         "var g=window._yttv&&window._yttv.Gn;"
@@ -725,6 +726,10 @@ static int read_state(int fd, pstate *s){
         "  if(o.title==='YouTube') o.title='';"
         "}"
         "if(!o.vid){try{var u=new URL(location.href); o.vid=u.searchParams.get('v')||'';}catch(e){}}"
+        "try{var cx=Math.floor((window.innerWidth||1920)/2),cy=Math.floor((window.innerHeight||1080)/2);"
+        "var es=document.elementsFromPoint(cx,cy),wt=0;"
+        "for(var i=0;i<es.length;i++){var tn=(es[i].tagName||'');if(tn.indexOf('YTLR-WATCH')===0){wt=1;break;}}"
+        "o.wt=wt;}catch(e){o.wt=null;}"
         "return JSON.stringify(o);"
         "}catch(e){return JSON.stringify({err:String(e).slice(0,120)});}})()";
     char *v = eval_value(fd, expr, 4000);
@@ -742,12 +747,16 @@ static int read_state(int fd, pstate *s){
     if(json_get_string(v,"f",tmp,sizeof(tmp))) s->frames=atol(tmp);
     if(json_get_string(v,"hash",tmp,sizeof(tmp))){ strncpy(s->hash,tmp,sizeof(s->hash)-1); }
     if(json_get_string(v,"muted",tmp,sizeof(tmp))){ if(!strcmp(tmp,"true")) s->muted=1; else if(!strcmp(tmp,"false")) s->muted=0; }
+    if(json_get_string(v,"wt",tmp,sizeof(tmp))){ if(!strcmp(tmp,"true")||!strcmp(tmp,"1")) s->wt=1; else if(!strcmp(tmp,"false")||!strcmp(tmp,"0")) s->wt=0; }
     free(v);
     return 0;
 }
 
 /* halaman player sebenarnya (bukan beranda/preview): hash berisi "watch" */
 static int on_watch(const pstate *s){ return s && strstr(s->hash,"watch")!=NULL; }
+
+/* route watch DAN elemen YTLR-WATCH benar-benar terpasang di layar */
+static int watch_visible(const pstate *s){ return on_watch(s) && s->wt!=0; }
 
 static int get_status(int fd, char *vid, size_t vidsz, double *t, double *dur, int *paused, char *title, size_t titlesz){
     pstate s;
@@ -764,6 +773,7 @@ static int recover_reload(int fd, const char *id);   /* fwd: dipakai cmd_play */
 static int try_confirm_play(int fd);                  /* fwd: dialog "Ya, putar" */
 static int recover_foreground(int *fdp, int *portp, const char *id, double pos);
 static int load_at(int fd, const char *id, double pos);   /* fwd: load tanpa relaunch */
+static int open_watch(int fd, const char *id, double pos); /* fwd: buka halaman watch via reload */
 
 static char *read_token(void){
     FILE *f=fopen(TOKEN_PATH,"r"); if(!f) return NULL;
@@ -1103,10 +1113,11 @@ static int cmd_status(int fd){
     if(read_state(fd,&s)<0){
         fprintf(stderr,"error: gagal baca status\n"); return 1;
     }
-    printf("vid=%s t=%.1f dur=%.1f paused=%s loop=%s vis=%s rs=%d hash=%s muted=%s title=%s\n",
+    printf("vid=%s t=%.1f dur=%.1f paused=%s loop=%s vis=%s rs=%d hash=%s wt=%s muted=%s title=%s\n",
         s.vid, s.t, s.dur, (s.paused==1?"true":(s.paused==0?"false":"unknown")),
         (s.loop==1?"true":(s.loop==0?"false":"unknown")), s.vis, s.rs,
-        s.hash[0]?s.hash:"?", (s.muted==1?"true":(s.muted==0?"false":"?")), s.title);
+        s.hash[0]?s.hash:"?", (s.wt==1?"1":(s.wt==0?"0":"?")),
+        (s.muted==1?"true":(s.muted==0?"false":"?")), s.title);
     if(strcmp(s.vis,"visible")!=0)
         fprintf(stderr,"[tvplay] webview %s (app minimize?) -> jalankan 'tvplay ensure'\n", s.vis[0]?s.vis:"unknown");
     return 0;
@@ -1175,28 +1186,13 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         sleep_ms(800);
     }
 
-    /* route-first: kalau masih di beranda, buka halaman watch DULU. Dulu loadVideoById
-       dipanggil saat UI di beranda -> video mulai "tak terlihat" lalu dianggap
-       audio-only dan memicu relaunch TizenBrew yang tidak perlu. */
-    {
-        char *h0 = eval_value(fd, "location.hash||''", 3000);
-        int hw = (h0 && strstr(h0,"watch")!=NULL);
-        if(h0) free(h0);
-        if(!hw){
-            fprintf(stderr,"[tvplay] buka route watch dulu (sebelum load)\n");
-            char ne[256];
-            snprintf(ne,sizeof(ne),"(function(){try{location.hash='#/watch?v=%s';return 'set';}catch(e){return String(e);}})()", id);
-            char *r0=eval_value(fd,ne,3000); if(r0) free(r0);
-            for(int i=0;i<8;i++){
-                sleep_ms(200);
-                if(picker_visible_cdp(fd)){ try_select_profile(fd); sleep_ms(600); break; }
-                char *h1=eval_value(fd,"location.hash||''",2000);
-                int w1=(h1 && strstr(h1,"watch")!=NULL);
-                if(h1) free(h1);
-                if(w1) break;
-            }
-            wait_for_player_api(fd, 3000);
-        }
+    /* route-first: kalau belum benar-benar di halaman watch, buka via reload ber-hash.
+       Hash-change biasa diabaikan router YouTube TV (revert ke #/). */
+    pstate s0; memset(&s0,0,sizeof(s0));
+    int pre_opened=0;
+    if(read_state(fd,&s0)==0 && !watch_visible(&s0)){
+        double p0=(s0.dur>1.0 && s0.t>1.0)? s0.t : 0.0;
+        if(open_watch(fd,id,p0)==0) pre_opened=1;
     }
 
     char expr[1024];
@@ -1205,15 +1201,17 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         "if(!g||typeof g.loadVideoById!=='function') return JSON.stringify({ok:false,err:'no loadVideoById'});"
         "g.loadVideoById({videoId:'%s'}); if(g.playVideo) g.playVideo(); return JSON.stringify({ok:true});"
         "}catch(e){return JSON.stringify({ok:false,err:String(e).slice(0,120)});}})()", id);
-    char *res = eval_value(fd, expr, 4000);
-    if(!res){ fprintf(stderr,"error: gagal memanggil loadVideoById\n"); free(id); return 3; }
-    fprintf(stderr,"[tvplay] call: %s\n", res);
-    if(strstr(res,"\"ok\":false") || strstr(res,"\"ok\": false")){
-        fprintf(stderr,"error: loadVideoById gagal: %s\n", res);
-        free(res); free(id); return 3;
+    if(!pre_opened){
+        char *res = eval_value(fd, expr, 4000);
+        if(!res){ fprintf(stderr,"error: gagal memanggil loadVideoById\n"); free(id); return 3; }
+        fprintf(stderr,"[tvplay] call: %s\n", res);
+        if(strstr(res,"\"ok\":false") || strstr(res,"\"ok\": false")){
+            fprintf(stderr,"error: loadVideoById gagal: %s\n", res);
+            free(res); free(id); return 3;
+        }
+        free(res);
+        if(try_confirm_play(fd)) sleep_ms(500);
     }
-    free(res);
-    if(try_confirm_play(fd)) sleep_ms(500);
 
     /* cek picker singkat (cold start bisa muncul telat); tidak ada picker = tidak nunggu */
     if(picker_visible_cdp(fd)) wait_and_select_profile(fd, 1500);
@@ -1296,41 +1294,41 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         }
     }
 
-    if(!on_watch(&s)){
+    if(!good && !watch_visible(&s)){
         double pos0 = (s.dur>1.0 && s.t>1.0)? s.t : 0.0;
-        fprintf(stderr,"[tvplay] belum di route watch (hash=%s) -> navigasi murah\n", s.hash[0]?s.hash:"?");
-        /* murah: set route watch + load ulang. Jangan relaunch kalau tidak perlu.
-           buffering butuh waktu: poll sampai ~4s, bukan 1 sampel 600ms. */
-        if(load_at(fd,id,pos0)==0){
+        for(int attempt=0; attempt<2 && !good; attempt++){
+            fprintf(stderr,"[tvplay] buka halaman watch (percobaan %d, hash=%s wt=%d)\n",
+                attempt+1, s.hash[0]?s.hash:"?", s.wt);
+            recovered=1;
+            if(open_watch(fd,id,pos0)!=0) continue;
             double tb=s.t;
-            for(int i=0;i<10;i++){
+            for(int i=0;i<12;i++){
                 sleep_ms(350);
                 if(read_state(fd,&s)<0) continue;
-                if(on_watch(&s) && s.paused==0 && s.t-tb>0.15 && !strcmp(s.vid,id)){ delta=s.t-tb; good=1; break; }
+                if(watch_visible(&s) && s.paused==0 && s.t-tb>0.15 && !strcmp(s.vid,id)){ delta=s.t-tb; good=1; break; }
                 if(s.t>tb) tb=s.t;
             }
         }
-        /* masih rusak: reload halaman (murah, tanpa relaunch app) */
+        /* masih gagal: reload halaman biasa, terakhir relaunch */
         if(!good){
-            fprintf(stderr,"[tvplay] navigasi murah belum berhasil -> reload halaman\n");
             recovered=1;
             if(recover_reload(fd,id)==0){
                 double tb=s.t;
                 for(int i=0;i<10;i++){
                     sleep_ms(400);
                     if(read_state(fd,&s)<0) continue;
-                    if(on_watch(&s) && s.paused==0 && s.t-tb>0.15 && !strcmp(s.vid,id)){ delta=s.t-tb; good=1; break; }
+                    if(watch_visible(&s) && s.paused==0 && s.t-tb>0.15 && !strcmp(s.vid,id)){ delta=s.t-tb; good=1; break; }
                     if(s.t>tb) tb=s.t;
                 }
             }
         }
-        /* relaunch hanya last resort: pemutar benar-benar tidak sehat */
-        if(!good && (s.paused!=0 || s.rs<=1 || s.dur<60.0 || strcmp(s.vid,id)!=0)){
-            fprintf(stderr,"[tvplay] reload masih gagal -> relaunch (last resort)\n");
+        if(!good){
+            double posr=(s.dur>1.0 && s.t>1.0)? s.t : pos0;
+            fprintf(stderr,"[tvplay] halaman watch tidak bisa dipakai -> relaunch (last resort)\n");
             recovered=1;
-            if(recover_foreground(&fd,portp,id,pos0)==0){
+            if(recover_foreground(&fd,portp,id,posr)==0){
                 double tb=s.t; sleep_ms(700); read_state(fd,&s); delta=s.t-tb;
-                good=(!strcmp(s.vid,id) && s.dur>60.0 && delta>0.15 && s.paused==0);
+                good=(watch_visible(&s) && !strcmp(s.vid,id) && s.dur>60.0 && delta>0.15 && s.paused==0);
             }
         }
     }
@@ -1340,58 +1338,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
     int loop_now = (loop_rc==0) ? (OPT_LOOP>=0?OPT_LOOP:saved_loop()) : s.loop;
     write_small_file(LAST_VID_PATH,id);
 
-    int ok = (good && !strcmp(s.vid,id) && s.dur>60.0 && delta>0.15 && s.paused==0 && s.muted!=1);
-
-    /* deteksi "audio-only" (layar di beranda, suara tetap jalan):
-       waktu maju tapi jumlah frame video tidak bertambah = video tidak tampil.
-       Satu-satunya perbaikan yang terbukti: kill + launch ulang (cold start). */
-    if(ok && !getenv("TVPLAY_NOFRONT") && on_watch(&s)){
-        long f1=s.frames; double f_t=s.t;
-        sleep_ms(900);
-        pstate s2; memset(&s2,0,sizeof(s2));
-        double dt2=0, rate2=-1;
-        if(read_state(fd,&s2)==0){
-            dt2=s2.t-f_t;
-            if(f1>=0 && s2.frames>=0 && dt2>0.3) rate2=(double)(s2.frames-f1)/dt2;
-        }
-        int lowfps_confirm=0;
-        if(rate2>=0 && rate2<10.0){
-            /* konfirmasi: saat halaman baru load/buffering frame bisa 0 sesaat */
-            long f2=s2.frames; double ft2=s2.t; double rate3=-1;
-            sleep_ms(700);
-            pstate s2b; memset(&s2b,0,sizeof(s2b));
-            if(read_state(fd,&s2b)==0){
-                double dt3=s2b.t-ft2;
-                if(f2>=0 && s2b.frames>=0 && dt3>0.3) rate3=(double)(s2b.frames-f2)/dt3;
-            }
-            if(rate3<0 || rate3>=10.0){
-                fprintf(stderr,"[tvplay] frame rendah sementara (%.1f -> %.1f fps), abaikan\n", rate2, rate3);
-            } else lowfps_confirm=1;
-        }
-        if(lowfps_confirm){
-            recovered=1;
-            fprintf(stderr,"[tvplay] t maju tapi laju frame rendah (%.1f fps, %ld->%ld) -> video tidak tampil\n", rate2, f1, s2.frames);
-            if(recover_foreground(&fd,portp,id,s2.t)==0){
-                pstate s3; memset(&s3,0,sizeof(s3));
-                double prev=-1, d2=0; int good2=0;
-                const int w3[8]={300,400,500,600,700,800,900,1000};
-                for(int i=0;i<8;i++){
-                    sleep_ms(w3[i]);
-                    if(read_state(fd,&s3)<0) continue;
-                    if(!strcmp(s3.vid,id) && s3.dur>60.0 && s3.paused==0 && (s3.t>0.2 || s3.rs>=2)){
-                        if(prev>=0 && s3.t-prev>0.15){ d2=s3.t-prev; good2=1; s=s3; break; }
-                        prev=s3.t;
-                    }
-                }
-                if(!good2){
-                    double tb=s3.t; sleep_ms(600); read_state(fd,&s3); d2=s3.t-tb;
-                    good2=(d2>0.15 && s3.paused==0 && !strcmp(s3.vid,id));
-                    s=s3;
-                }
-                delta=d2; ok=good2;
-            }
-        }
-    }
+    int ok = (good && watch_visible(&s) && !strcmp(s.vid,id) && s.dur>60.0 && delta>0.15 && s.paused==0 && s.muted!=1);
 
     /* loop bisa ter-reset oleh restart/reload saat recovery: pastikan sekali lagi */
     if((OPT_LOOP==1 || (OPT_LOOP<0 && saved_loop()==1)) && s.loop!=1){
@@ -1406,7 +1353,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
     if(ok && recovered){
         sleep_ms(1200);
         pstate st2; memset(&st2,0,sizeof(st2));
-        if(read_state(fd,&st2)==0 && (!on_watch(&st2) || strcmp(st2.vid,id)!=0)){
+        if(read_state(fd,&st2)==0 && (!watch_visible(&st2) || strcmp(st2.vid,id)!=0)){
             double pos2=(st2.t>1.0)?st2.t:0.0;
             fprintf(stderr,"[tvplay] pasca-recovery halaman reset (hash=%s vid=%s) -> pulihkan murah\n",
                 st2.hash[0]?st2.hash:"?", st2.vid[0]?st2.vid:"-");
@@ -1415,7 +1362,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
                 for(int i=0;i<8;i++){
                     sleep_ms(400);
                     if(read_state(fd,&st2)<0) continue;
-                    if(on_watch(&st2) && st2.paused==0 && st2.t-tb>0.15 && !strcmp(st2.vid,id)){
+                    if(watch_visible(&st2) && st2.paused==0 && st2.t-tb>0.15 && !strcmp(st2.vid,id)){
                         delta=st2.t-tb; st_ok=1; break;
                     }
                     if(st2.t>tb) tb=st2.t;
@@ -1627,7 +1574,7 @@ static int cmd_ensure(int *fdp){
     read_state(fd,&s);
     double delta=s.t-t1;
 
-    if(delta>0.15 && !getenv("TVPLAY_NOFRONT") && s.vid[0] && on_watch(&s)){
+    if(delta>0.15 && !getenv("TVPLAY_NOFRONT") && s.vid[0] && on_watch(&s) && s.wt==0){
         long f1=s.frames; double f_t=s.t;
         sleep_ms(900);
         pstate s2; memset(&s2,0,sizeof(s2));
@@ -1714,6 +1661,32 @@ static int load_at(int fd, const char *id, double pos){
         if(h) free(h);
     }
     return okw?0:-1;
+}
+
+/* YouTube TV mengabaikan perubahan location.hash dari UI beranda (langsung revert
+   ke #/), dan loadVideoById saat UI di beranda hanya memutar audio tanpa video.
+   Jalan murah yang terbukti: reload dokumen dengan URL #/watch?v=<id> (app
+   TizenBrew TIDAK di-restart), lalu panggil loadVideoById. */
+static int open_watch(int fd, const char *id, double pos){
+    char expr[512];
+    snprintf(expr,sizeof(expr),
+        "(function(){try{history.replaceState(null,'','#/watch?v=%s');location.reload();return 'reload';}"
+        "catch(e){return String(e);}})()", id);
+    fprintf(stderr,"[tvplay] buka halaman watch via reload (tanpa restart app)\n");
+    char *r=eval_value(fd,expr,2500); if(r) free(r);
+
+    int ready=0;
+    for(int i=0;i<48;i++){
+        sleep_ms(250);
+        if(picker_visible_cdp(fd)){ try_select_profile(fd); sleep_ms(500); }
+        char *v=eval_value(fd,"(function(){try{var g=window._yttv&&window._yttv.Gn;"
+            "return (g&&typeof g.loadVideoById==='function')?'1':'0';}catch(e){return '0';}})()",1500);
+        if(v && !strcmp(v,"1")){ ready=1; free(v); break; }
+        if(v) free(v);
+    }
+    if(!ready){ fprintf(stderr,"[tvplay] player API belum siap setelah reload\n"); return -1; }
+    if(picker_visible_cdp(fd)){ try_select_profile(fd); sleep_ms(500); }
+    return load_at(fd,id,pos);
 }
 
 static volatile sig_atomic_t g_stop=0;
