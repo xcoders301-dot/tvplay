@@ -1278,6 +1278,14 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         }
     }
 
+    /* loop bisa ter-reset oleh restart/reload saat recovery: pastikan sekali lagi */
+    if((OPT_LOOP==1 || (OPT_LOOP<0 && saved_loop()==1)) && s.loop!=1){
+        apply_loop(fd, 1);
+        pstate sl; memset(&sl,0,sizeof(sl));
+        if(read_state(fd,&sl)==0) s=sl;
+    }
+    loop_now = s.loop;
+
     printf("OK=%s vid=%s t=%.1f dur=%.1f paused=%s delta=%.1f loop=%s title=%s\n",
         ok?"true":"false", s.vid, s.t, s.dur, (s.paused==1?"true":(s.paused==0?"false":"unknown")), delta,
         (loop_now==1?"true":(loop_now==0?"false":"unknown")), s.title);
@@ -1458,6 +1466,10 @@ static int cmd_ensure(int *fdp){
                 double tb=s2.t; sleep_ms(500); read_state(fd,&s); delta=s.t-tb;
             }
         }
+    }
+
+    if((OPT_LOOP==1 || (OPT_LOOP<0 && saved_loop()==1)) && s.loop!=1){
+        apply_loop(fd, 1); read_state(fd,&s);
     }
 
     printf("OK=%s vis=%s vid=%s t=%.1f dur=%.1f paused=%s loop=%s\n",
@@ -1669,7 +1681,7 @@ int main(int argc, char **argv){
         argc=w;
     }
 
-    int auto_launch = (!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"resume"));
+    int auto_launch = (!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"resume")||!strcmp(cmd,"front"));
     int fd=connect_cdp(auto_launch);
     if(fd<0) return 1;
     int port = get_port();
