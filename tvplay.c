@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/select.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -1854,9 +1855,11 @@ static int open_watch_native(int fd, const char *id, double pos, int quick){
     return -3;
 }
 
-/* ---- jalur UI pencarian (tetap tanpa reload halaman) ----
+/* ---- jalur UI pencarian (tanpa reload halaman) ----
    Halaman hasil TIDAK me-refresh kalau hanya hash yang diubah (instance halaman
-   di-cache), jadi pencarian harus benar-benar diketik lalu Enter. */
+   di-cache), jadi pencarian harus benar-benar diketik lalu TELUSURI.
+   Pengetikan lewat event keyboard TIDAK andal (karakter acak hilang karena
+   autosuggest), jadi dipakai keyboard virtual di layar (ketuk tombol huruf). */
 static int elem_center(int fd, const char *sel, int *xp, int *yp){
     char expr[512];
     snprintf(expr,sizeof(expr),
@@ -1874,66 +1877,124 @@ static int elem_center(int fd, const char *sel, int *xp, int *yp){
     return ok;
 }
 
-static void send_key(int fd, int code, const char *key, const char *text){
-    char p[300];
-    if(text && *text){
-        snprintf(p,sizeof(p),
-            "{\"type\":\"keyDown\",\"windowsVirtualKeyCode\":%d,\"nativeVirtualKeyCode\":%d,"
-            "\"key\":\"%s\",\"code\":\"%s\",\"text\":\"%s\",\"unmodifiedText\":\"%s\"}",
-            code,code,key,key,text,text);
-    } else {
-        snprintf(p,sizeof(p),
-            "{\"type\":\"rawKeyDown\",\"windowsVirtualKeyCode\":%d,\"nativeVirtualKeyCode\":%d,"
-            "\"key\":\"%s\",\"code\":\"%s\"}", code,code,key,key);
-    }
-    char *r=cdp_call(fd,"Input.dispatchKeyEvent",p,2500); if(r) free(r);
-    snprintf(p,sizeof(p),
-        "{\"type\":\"keyUp\",\"windowsVirtualKeyCode\":%d,\"nativeVirtualKeyCode\":%d,"
-        "\"key\":\"%s\",\"code\":\"%s\"}", code,code,key,key);
-    r=cdp_call(fd,"Input.dispatchKeyEvent",p,2500); if(r) free(r);
-}
-
-/* panjang teks di kotak pencarian (placeholder diabaikan) */
-static int searchbox_len(int fd){
+/* ambil peta tombol keyboard virtual: baris "LABEL X Y" */
+static int kb_fetch(int fd, char *buf, size_t cap){
     char *r=eval_value(fd,
-        "(function(){var e=document.querySelector('ytlr-search-text-box');if(!e)return '-1';"
-        "var t=(e.innerText||e.textContent||'').replace(/\\s+/g,' ').trim();"
-        "if(t==='Penelusuran'||t==='Search')t='';return String(t.length);})()",1500);
+        "(function(){var els=document.getElementsByTagName('*'),o='';"
+        "for(var i=0;i<els.length;i++){var e=els[i];var tn=e.tagName.toLowerCase();"
+        "if(tn.indexOf('keyboard-key')<0)continue;var b=e.getBoundingClientRect();"
+        "if(b.width<=0||b.height<=0)continue;"
+        "var t=(e.innerText||'').replace(/\\s+/g,' ').trim();if(!t)continue;"
+        "o+=t+' '+Math.round(b.left+b.width/2)+' '+Math.round(b.top+b.height/2)+'\\n';}"
+        "return o;})()",3000);
     if(!r) return -1;
-    int n=atoi(r); free(r); return n;
+    strncpy(buf,r,cap-1); buf[cap-1]=0; free(r);
+    return 0;
 }
 
-static int typed_len(const char *q){
-    int n=0;
-    for(const char *p=q; *p; p++){
-        char c=*p;
-        if((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c==' ') n++;
+static int kb_lookup(const char *map, const char *label, int ci, int *x, int *y){
+    const char *p=map;
+    while(p && *p){
+        const char *sp=strchr(p,' ');
+        if(sp){
+            size_t n=(size_t)(sp-p);
+            if(n==strlen(label) && (ci?strncasecmp(p,label,n):strncmp(p,label,n))==0){
+                int a=0,b=0;
+                if(sscanf(sp+1,"%d %d",&a,&b)==2 && a>0 && b>0){ *x=a; *y=b; return 0; }
+            }
+        }
+        const char *nl=strchr(p,'\n'); p=nl?nl+1:NULL;
     }
-    return n;
+    return -1;
 }
 
-/* ketik teks ke kotak pencarian; hanya karakter aman (huruf/angka/spasi) */
-static void type_query(int fd, const char *q){
-    for(const char *p=q; *p; p++){
-        char c=*p, k[2]={c,0};
-        int code=0;
-        if(c>='a'&&c<='z') code='A'+(c-'a');
-        else if(c>='A'&&c<='Z') code=c;
-        else if(c>='0'&&c<='9') code=c;
-        else if(c==' ') code=32;
-        else continue;                 /* tanda baca dilewati */
-        send_key(fd,code,k,c==' '?" ":k);
-        sleep_ms(120);
-    }
+static int kb_has(const char *map, const char *label){
+    int x=0,y=0; return kb_lookup(map,label,0,&x,&y)==0;
 }
 
-static void clear_searchbox(int fd){
-    for(int i=0;i<12;i++){
-        int n=searchbox_len(fd);
-        if(n<=0) return;
-        send_key(fd,8,"Backspace",NULL);
-        sleep_ms(90);
+/* teks di kotak pencarian ("" kalau kosong/placeholder); NULL kalau kotak tidak ada */
+static char *searchbox_text(int fd){
+    char *r=eval_value(fd,
+        "(function(){var e=document.querySelector('ytlr-search-text-box');if(!e)return 'NOBOX';"
+        "var t=(e.innerText||e.textContent||'').replace(/\\s+/g,' ').trim();"
+        "if(t==='Penelusuran'||t==='Search')t='';return t;})()",1500);
+    if(!r) return NULL;
+    if(!strcmp(r,"NOBOX")){ free(r); return NULL; }
+    return r;
+}
+
+/* teks yang diharapkan muncul di kotak setelah query diketik via keyboard layar
+   (huruf kecil, hanya huruf/angka/spasi) */
+static void expect_text(const char *q, char *out, size_t cap){
+    size_t j=0;
+    for(const char *p=q;*p;p++){
+        unsigned char c=(unsigned char)*p;
+        if(isalpha(c)||isdigit(c)){ if(j+1<cap) out[j++]=(char)tolower(c); }
+        else if(c==' '){ if(j+1<cap) out[j++]=' '; }
     }
+    out[j]=0;
+    char *b=out, *e=out+j;
+    while(b<e && *b==' ') b++;
+    while(e>b && e[-1]==' ') e--;
+    memmove(out,b,(size_t)(e-b)); out[e-b]=0;
+}
+
+static int kb_tap(int fd, char *map, size_t cap, const char *label){
+    int x=0,y=0;
+    if(kb_lookup(map,label,0,&x,&y)!=0) return -1;
+    cdp_tap(fd,x,y);
+    return 0;
+}
+
+static int kb_clear(int fd, char *map, size_t cap){
+    char *cur=searchbox_text(fd);
+    int n=cur?(int)strlen(cur):0;
+    free(cur);
+    for(int i=0;i<n;i++){
+        if(kb_tap(fd,map,cap,"HAPUS")!=0) return -1;
+        sleep_ms(70);
+    }
+    return 0;
+}
+
+/* ketik query lewat tombol keyboard layar; 0 = kotak berisi teks yang diharapkan */
+static int kb_type(int fd, const char *q){
+    char map[6144], want[512];
+    expect_text(q,want,sizeof(want));
+    if(kb_fetch(fd,map,sizeof(map))!=0) return -1;
+    if(!kb_has(map,"TELUSURI")) return -1;
+    kb_clear(fd,map,sizeof(map));
+    for(const char *p=q;*p;p++){
+        unsigned char c=(unsigned char)*p;
+        char label[2]={0,0};
+        int switched=0;
+        if(c==' '){ strcpy(label,"SPASI"); }
+        else if(isalpha(c)){ label[0]=(char)toupper(c); }
+        else if(isdigit(c)){
+            label[0]=(char)c;
+            if(!kb_has(map,label)){
+                if(kb_tap(fd,map,sizeof(map),"&123")!=0) return -1;
+                sleep_ms(220);
+                if(kb_fetch(fd,map,sizeof(map))!=0) return -1;
+                switched=1;
+            }
+        } else continue;
+        if(kb_tap(fd,map,sizeof(map),label)!=0) return -1;
+        sleep_ms(70);
+        if(switched){
+            kb_fetch(fd,map,sizeof(map));
+            int x=0,y=0;
+            if(kb_lookup(map,"ABC",1,&x,&y)==0 || kb_lookup(map,"abc",1,&x,&y)==0){
+                cdp_tap(fd,x,y); sleep_ms(180);
+                kb_fetch(fd,map,sizeof(map));
+            }
+        }
+    }
+    char *got=searchbox_text(fd);
+    int ok = got && !strcmp(got,want);
+    if(!ok) fprintf(stderr,"[tvplay] pencarian: kotak '%s' != '%s'\n", got?got:"(null)", want);
+    free(got);
+    return ok?0:-1;
 }
 
 /* Buka video lewat halaman pencarian YouTube TV: tanpa reload halaman, tanpa
@@ -1943,8 +2004,6 @@ static int open_watch_search(int fd, const char *id, const char *query){
     if(looks_like_video_id(query)) return -1;
     char *urlid=extract_video_id_from_url(query);
     if(urlid){ free(urlid); return -1; }
-    int want=typed_len(query);
-    if(want<=0) return -1;
 
     pstate s; memset(&s,0,sizeof(s));
     if(read_state(fd,&s)!=0) return -1;
@@ -1954,26 +2013,28 @@ static int open_watch_search(int fd, const char *id, const char *query){
         int bx=0,by=0;
         if(elem_center(fd,"ytlr-search-text-box",&bx,&by)!=0) return -1;
         cdp_tap(fd,bx,by);
-        int ok=0;
-        for(int i=0;i<12;i++){
+        int seen=0;
+        char map[6144];
+        for(int i=0;i<16;i++){
             sleep_ms(250);
-            memset(&s,0,sizeof(s));
-            if(read_state(fd,&s)==0 && strstr(s.hash,"search")){ ok=1; break; }
+            if(kb_fetch(fd,map,sizeof(map))==0 && kb_has(map,"TELUSURI")){ seen=1; break; }
         }
-        if(!ok) return -1;
+        if(!seen) return -1;
+    }
+    if(kb_type(fd,query)!=0){
+        /* satu percobaan lagi dengan jeda lebih longgar */
+        char map[6144];
+        if(kb_fetch(fd,map,sizeof(map))!=0) return -1;
+        kb_clear(fd,map,sizeof(map));
         sleep_ms(200);
+        if(kb_type(fd,query)!=0) return -1;
     }
-    clear_searchbox(fd);
-    type_query(fd,query);
-    if(searchbox_len(fd)!=want){
-        fprintf(stderr,"[tvplay] pencarian: teks tidak utuh, ulangi ketik\n");
-        clear_searchbox(fd);
-        type_query(fd,query);
-        if(searchbox_len(fd)!=want) return -1;
-    }
-    send_key(fd,13,"Enter","\\r");
+    char map[6144];
+    if(kb_fetch(fd,map,sizeof(map))!=0) return -1;
+    if(kb_tap(fd,map,sizeof(map),"TELUSURI")!=0) return -1;
+
     int x=0,y=0;
-    if(find_target_tile(fd,id,20,250,&x,&y)!=0) return -1;
+    if(find_target_tile(fd,id,24,250,&x,&y)!=0) return -1;
     fprintf(stderr,"[tvplay] klik hasil pencarian (%d,%d) -> navigasi watch tanpa reload\n", x, y);
     cdp_tap(fd,x,y);
     for(int i=0;i<12;i++){
@@ -1990,7 +2051,9 @@ static int open_watch(int fd, const char *id, double pos, int quick){
         "(function(){try{history.replaceState(null,'','#/watch?v=%s');location.reload();return 'reload';}"
         "catch(e){return String(e);}})()", id);
     g_last_open_reload=0;
-    if(open_watch_native(fd,id,pos,quick)==0){
+    /* Cek kartu di beranda singkat saja: kalau tidak ada, jalur pencarian jauh
+       lebih cepat daripada menunggu feed beranda (cold start). */
+    if(open_watch_native(fd,id,pos,1)==0){
         fprintf(stderr,"[tvplay] halaman watch dibuka via kartu video target (tanpa reload, tanpa splash)\n");
         return 0;
     }
