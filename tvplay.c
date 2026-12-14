@@ -1340,9 +1340,12 @@ static int leave_watch(int fd){
 /* Teks pencarian asli (kalau input user berupa judul, bukan id/url).
    Dipakai jalur UI pencarian: video baru tidak perlu reload halaman. */
 static const char *g_query_text = NULL;
+/* id video yang benar-benar dibuka (bisa beda upload dari id yang diminta) */
+static char g_last_open_vid[16] = {0};
 
 static int cmd_play(int *fdp, int *portp, const char *query){
     int fd=*fdp;
+    g_last_open_vid[0]=0;
     fprintf(stderr,"[tvplay] resolve: %s\n", query);
     char *id = resolve_query_to_id(query);
     if(!id){ fprintf(stderr,"error: tidak bisa menemukan videoId untuk query '%s'\n", query); return 2; }
@@ -1395,6 +1398,13 @@ static int cmd_play(int *fdp, int *portp, const char *query){
            video berbeda harus mulai dari 0, bukan dari menit video sebelumnya */
         double p0=(!strcmp(s0.vid,id) && s0.dur>1.0 && s0.t>1.0)? s0.t : 0.0;
         if(open_watch(fd,id,p0,from_watch)==0) pre_opened=1;
+    }
+    /* kalau yang terbuka ternyata upload lain (id persis tidak ada di hasil
+       pencarian), pakai id yang benar-benar terbuka agar verifikasi konsisten */
+    if(pre_opened && g_last_open_vid[0] && strcmp(g_last_open_vid,id)!=0){
+        fprintf(stderr,"[tvplay] terbuka video %s (diminta %s) -> dipakai video yang terbuka\n",
+                g_last_open_vid, id);
+        free(id); id=strdup(g_last_open_vid);
     }
 
     char expr[1024];
@@ -1941,7 +1951,10 @@ static int open_watch_native(int fd, const char *id, double pos, int quick){
     for(int i=0;i<12;i++){
         sleep_ms(200);
         pstate s; memset(&s,0,sizeof(s));
-        if(read_state(fd,&s)==0 && watch_visible(&s) && !strcmp(s.vid,id)) return 0;
+        if(read_state(fd,&s)==0 && watch_visible(&s) && !strcmp(s.vid,id)){
+            snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",id);
+            return 0;
+        }
     }
     return -3;
 }
@@ -2309,6 +2322,7 @@ static int pick_result_lockup(int fd, const char *id, int tries, int delay_ms){
         if(x>0&&y>0){
             fprintf(stderr,"[tvplay] klik hasil pencarian yang cocok videoId (%d,%d)\n", x, y);
             g_tap_site="hasil"; cdp_tap(fd,x,y);
+            snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",id);
             ok=0;
         }
         if(ok==0) return 0;
@@ -2342,6 +2356,57 @@ static int ensure_home(int fd){
     return -1;
 }
 
+/* Ambil hasil pencarian PALING ATAS (pojok kiri-atas) yang benar-benar video.
+   Dipakai hanya kalau upload dengan videoId persis tidak ada di daftar hasil:
+   lebih baik memutar upload lain dari lagu yang sama daripada tidak memutar
+   apa pun. Mengembalikan videoId yang diklik lewat outid. */
+static int pick_result_any(int fd, int tries, int delay_ms, char *outid, size_t cap){
+    for(int i=0;i<tries;i++){
+        if(i) sleep_ms(delay_ms);
+        char *r=eval_value(fd,
+            "(function(){var ls=document.querySelectorAll('yt-lockup-view-model'),best=null,bestId='',clicked=0,firstClick=null;"
+            "for(var i=0;i<ls.length;i++){var e=ls[i],as=e.querySelectorAll('a[href]'),id='';"
+            "for(var j=0;j<as.length;j++){var m=(as[j].getAttribute('href')||'').match(/[?&]v=([A-Za-z0-9_-]{11})/);"
+            "if(m){id=m[1];break;}}"
+            "if(!id)continue;var b=e.getBoundingClientRect();if(b.width<200||b.height<120)continue;"
+            "var cx=Math.round(b.left+b.width/2),cy=Math.round(b.top+b.height/2);"
+            "if(!firstClick)firstClick=as[0];"
+            "if(cy<120||cy>1050||cx<40||cx>1900)continue;"
+            "var h=document.elementFromPoint(cx,cy);"
+            "if(!h||!(h===e||e.contains(h)||(h.contains&&h.contains(e))))continue;"
+            "if(!best||cy<best.cy||(cy===best.cy&&cx<best.cx)){best={x:cx,y:cy,cx:cx,cy:cy};bestId=id;}}"
+            "if(best)return JSON.stringify({id:bestId,x:best.x,y:best.y});"
+            "if(firstClick){try{firstClick.click();return JSON.stringify({id:bestId,clicked:1});}catch(e){}}"
+            "return '';})()",2500);
+        if(!r) continue;
+        const char *pi=strstr(r,"\"id\":\"");
+        char gid[16]={0};
+        if(pi){ const char *q=pi+6; int n=0; while(q[n] && q[n]!='\"' && n<15){ gid[n]=q[n]; n++; } gid[n]=0; }
+        int clicked = strstr(r,"clicked")!=NULL;
+        const char *px=strstr(r,"\"x\":"); const char *py=strstr(r,"\"y\":");
+        int x=0,y=0;
+        if(px&&py){ x=atoi(px+4); y=atoi(py+4); }
+        free(r);
+        if(gid[0]) snprintf(outid,cap,"%s",gid);
+        if(x>0&&y>0){
+            fprintf(stderr,"[tvplay] upload target tidak ada di hasil -> putar hasil teratas (%s) di (%d,%d)\n", gid, x, y);
+            g_tap_site="hasil-teratas"; cdp_tap(fd,x,y);
+            return 0;
+        }
+        if(clicked && gid[0]) return 1;   /* diklik lewat JS */
+    }
+    return -1;
+}
+
+static int wait_watch_any(int fd){
+    for(int i=0;i<14;i++){
+        sleep_ms(180);
+        pstate s; memset(&s,0,sizeof(s));
+        if(read_state(fd,&s)==0 && watch_visible(&s)) return 0;
+    }
+    return -1;
+}
+
 /* Buka video lewat halaman pencarian YouTube TV: tanpa reload halaman, tanpa
    splash, metadata benar (route watch dibangun dari hasil yang diklik). */
 static int open_watch_search(int fd, const char *id, const char *query){
@@ -2356,6 +2421,9 @@ static int open_watch_search(int fd, const char *id, const char *query){
     }
 
     for(int attempt=0; attempt<2; attempt++){
+        /* tiap percobaan mulai dari beranda: di halaman hasil papan tombol
+           sering tidak mau muncul lagi */
+        if(attempt && ensure_home(fd)!=0) continue;
         if(ensure_search_open(fd)!=0){
             if(getenv("TVPLAY_DEBUG"))
                 fprintf(stderr,"[tvplay] pencarian: kotak telusur tidak siap (percobaan %d)\n", attempt+1);
@@ -2372,6 +2440,14 @@ static int open_watch_search(int fd, const char *id, const char *query){
         int p=pick_result_lockup(fd,id,14,300);
         if(p>=0 && wait_watch_target(fd,id)==0){
             fprintf(stderr,"[tvplay] watch dibuka via hasil pencarian (tanpa reload, tanpa splash)\n");
+            return 0;
+        }
+        /* upload dengan id persis tidak ada di daftar hasil: pakai hasil
+           teratas (lagu yang sama, upload lain) supaya tetap diputar */
+        char gotid[16]={0};
+        if(pick_result_any(fd,3,300,gotid,sizeof(gotid))>=0 && wait_watch_any(fd)==0){
+            if(gotid[0]) snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",gotid);
+            fprintf(stderr,"[tvplay] watch dibuka via hasil teratas (%s, tanpa reload)\n", gotid);
             return 0;
         }
         if(getenv("TVPLAY_DEBUG")){
