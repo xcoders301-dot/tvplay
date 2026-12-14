@@ -2125,8 +2125,18 @@ static int ensure_search_open(int fd){
             fprintf(stderr,"[tvplay] buka kotak telusur: tap (%d,%d) hash=%s attempt=%d\n",
                     bx, by, s.hash[0]?s.hash:"?", attempt+1);
         g_tap_site="buka-kotak"; cdp_tap(fd,bx,by);
+        /* papan tombol baru muncul setelah kotak telusur benar-benar fokus;
+           beri waktu render/animasi cukup (dulu 1,9s lalu menyerah) */
+        for(int i=0;i<24;i++){
+            sleep_ms(150);
+            if(kb_fetch(fd,map,sizeof(map))!=0 || !kb_has(map,"TELUSURI")) continue;
+            char *t=searchbox_text(fd);
+            if(t){ free(t); return 0; }
+        }
+        /* sekali lagi: ketuk kotak (fokus ulang) lalu tunggu lebih lama */
+        g_tap_site="buka-kotak"; cdp_tap(fd,bx,by);
         for(int i=0;i<16;i++){
-            sleep_ms(120);
+            sleep_ms(150);
             if(kb_fetch(fd,map,sizeof(map))!=0 || !kb_has(map,"TELUSURI")) continue;
             char *t=searchbox_text(fd);
             if(t){ free(t); return 0; }
@@ -2306,24 +2316,42 @@ static int pick_result_lockup(int fd, const char *id, int tries, int delay_ms){
     return -1;
 }
 
+/* Pastikan berada di BERANDA (#/). Di beranda kotak telusur selalu memfokuskan
+   diri dan memunculkan papan tombol; di halaman hasil (#/search?) papan tombol
+   kadang tersembunyi dan ketukan pada kotak tidak memunculkannya lagi.
+   Dari #/search? satu BACK kembali ke beranda; BACK di beranda sendiri tidak
+   menutup app (terverifikasi). Route lain (mis. #/results) tidak disentuh karena
+   BACK di sana bisa menutup app YouTube TV. */
+static int ensure_home(int fd){
+    for(int i=0;i<4;i++){
+        pstate s; memset(&s,0,sizeof(s));
+        if(read_state(fd,&s)!=0) return -1;
+        if(!on_watch(&s) && !strcmp(s.hash,"#/")) return 0;
+        int safe = on_watch(&s) || !strncmp(s.hash,"#/search",8);
+        if(!safe){
+            if(getenv("TVPLAY_DEBUG"))
+                fprintf(stderr,"[tvplay] beranda: route tidak dikenal (%s), jangan BACK\n", s.hash);
+            return -1;
+        }
+        if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] beranda: BACK dari %s\n", s.hash);
+        send_back_key(fd);
+        sleep_ms(600);
+    }
+    pstate s; memset(&s,0,sizeof(s));
+    if(read_state(fd,&s)==0 && !on_watch(&s) && !strcmp(s.hash,"#/")) return 0;
+    return -1;
+}
+
 /* Buka video lewat halaman pencarian YouTube TV: tanpa reload halaman, tanpa
    splash, metadata benar (route watch dibangun dari hasil yang diklik). */
 static int open_watch_search(int fd, const char *id, const char *query){
     if(!query || !*query) return -1;
 
-    /* Setelah BACK dari watch, layar kadang masih sesaat di route watch
-       (transisi). Beri waktu, jangan langsung menyerah -> reload. */
-    pstate s; memset(&s,0,sizeof(s));
-    int ready=0;
-    for(int i=0;i<10;i++){
-        memset(&s,0,sizeof(s));
-        if(read_state(fd,&s)==0 && !watch_visible(&s)){ ready=1; break; }
-        if(i && getenv("TVPLAY_DEBUG"))
-            fprintf(stderr,"[tvplay] pencarian: tunggu keluar watch (hash=%s wt=%d)\n", s.hash, s.wt);
-        sleep_ms(200);
-    }
-    if(!ready){
-        if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] pencarian: masih di watch (hash=%s wt=%d)\n", s.hash, s.wt);
+    /* Harus di beranda dulu: di sana kotak telusur benar-benar fokus dan papan
+       tombol muncul. Dari halaman hasil (#/search?) papan tombol tidak mau
+       muncul lagi -> dulu jatuh ke reload (splash). */
+    if(ensure_home(fd)!=0){
+        if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] pencarian: tidak bisa mencapai beranda\n");
         return -1;
     }
 
