@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <time.h>
@@ -44,9 +45,9 @@ static int connect_tcp(const char *host, int port, int timeout_ms){
     int flags = fcntl(fd,F_GETFL,0); fcntl(fd,F_SETFL,flags|O_NONBLOCK);
     int r = connect(fd,(struct sockaddr*)&sa,sizeof(sa));
     if(r<0 && errno!=EINPROGRESS){ close(fd); return -1; }
-    fd_set wf; FD_ZERO(&wf); FD_SET(fd,&wf);
-    struct timeval tv; tv.tv_sec=timeout_ms/1000; tv.tv_usec=(timeout_ms%1000)*1000;
-    r = select(fd+1,NULL,&wf,NULL,&tv);
+    /* poll(): aman untuk fd besar (select/fd_set overflow saat scan ribuan port) */
+    struct pollfd pfd; pfd.fd=fd; pfd.events=POLLOUT; pfd.revents=0;
+    r = poll(&pfd,1,timeout_ms);
     if(r<=0){ close(fd); return -1; }
     int err=0; socklen_t el=sizeof(err); getsockopt(fd,SOL_SOCKET,SO_ERROR,&err,&el);
     if(err){ close(fd); return -1; }
@@ -292,44 +293,52 @@ static void write_small_file(const char *path, const char *val){
 static int saved_loop(void){ char b[32]; if(!read_small_file(LOOP_PATH,b,sizeof(b))) return -1; return (b[0]=='1')?1:0; }
 
 static int scan_for_port(void){
-    /* fast scan: connect nonblocking dalam batch besar, lalu cek /json/list hanya untuk port yang tersambung */
-    int found[64]; int nfound=0;
+    /* scan cepat: connect nonblocking per batch besar, tunggu dengan poll()
+       (select/fd_set tidak aman untuk ribuan fd: FD_SETSIZE overflow) */
     int batch=SCAN_BATCH;
     if(batch<64) batch=64;
-    for(int base=SCAN_LO;base<SCAN_HI && nfound==0;base+=batch){
+    if(batch>4096) batch=4096;
+
+    for(int base=SCAN_LO;base<SCAN_HI;base+=batch){
         int hi2=base+batch; if(hi2>SCAN_HI) hi2=SCAN_HI;
-        int fds[4096]; int ports[4096]; int nf=0;
+        int nf=0;
+        static struct pollfd pfds[4096];
+        static int ports[4096];
         for(int p=base;p<hi2;p++){
             struct sockaddr_in sa; memset(&sa,0,sizeof(sa));
             sa.sin_family=AF_INET; sa.sin_port=htons(p); inet_pton(AF_INET,TV_HOST,&sa.sin_addr);
             int fd=socket(AF_INET,SOCK_STREAM,0); if(fd<0) continue;
             int flags=fcntl(fd,F_GETFL,0); fcntl(fd,F_SETFL,flags|O_NONBLOCK);
             int r=connect(fd,(struct sockaddr*)&sa,sizeof(sa));
-            if(r==0){ fds[nf]=fd; ports[nf]=p; nf++; }
-            else if(errno==EINPROGRESS){ fds[nf]=fd; ports[nf]=p; nf++; }
-            else { close(fd); }
-        }
-        if(nf==0) continue;
-        struct timeval tv; tv.tv_sec=0; tv.tv_usec=150000; /* 150ms per batch */
-        fd_set wf; FD_ZERO(&wf); int maxfd=-1;
-        for(int i=0;i<nf;i++){ FD_SET(fds[i],&wf); if(fds[i]>maxfd) maxfd=fds[i]; }
-        select(maxfd+1,NULL,&wf,NULL,&tv);
-        for(int i=0;i<nf;i++){
-            int err=0; socklen_t el=sizeof(err); getsockopt(fds[i],SOL_SOCKET,SO_ERROR,&err,&el);
-            if(err==0 && FD_ISSET(fds[i],&wf)) {
-                /* connected - check if it serves /json/list with page */
-                /* do blocking http check */
-                int flags=fcntl(fds[i],F_GETFL,0); fcntl(fds[i],F_SETFL,flags & ~O_NONBLOCK);
-                close(fds[i]);
-                char *lst=http_get(TV_HOST,ports[i],"/json/list");
-                if(lst){ if(strstr(lst,"\"type\"") && strstr(lst,"\"page\"")){ found[nfound++]=ports[i]; free(lst); break; } free(lst); }
+            if(r==0 || errno==EINPROGRESS){
+                pfds[nf].fd=fd; pfds[nf].events=POLLOUT; pfds[nf].revents=0;
+                ports[nf]=p; nf++;
             } else {
-                close(fds[i]);
+                close(fd);
             }
         }
-        /* close remaining? we closed in loop */
+        if(nf==0) continue;
+        int pr=poll(pfds,nf,150); /* 150ms per batch */
+        if(pr<=0){ for(int i=0;i<nf;i++) close(pfds[i].fd); continue; }
+
+        int hit=-1;
+        for(int i=0;i<nf;i++){
+            if(!(pfds[i].revents & (POLLOUT|POLLERR|POLLHUP))) { close(pfds[i].fd); continue; }
+            int err=0; socklen_t el=sizeof(err);
+            getsockopt(pfds[i].fd,SOL_SOCKET,SO_ERROR,&err,&el);
+            close(pfds[i].fd); pfds[i].fd=-1;
+            if(err!=0) continue;
+            char *lst=http_get(TV_HOST,ports[i],"/json/list");
+            if(lst){
+                if(strstr(lst,"\"type\"") && strstr(lst,"\"page\"")) hit=ports[i];
+                free(lst);
+                if(hit>0) break;
+            }
+        }
+        /* tutup sisa fd batch */
+        for(int i=0;i<nf;i++) if(pfds[i].fd>=0) close(pfds[i].fd);
+        if(hit>0) return hit;
     }
-    if(nfound>0) return found[0];
     return 0;
 }
 
