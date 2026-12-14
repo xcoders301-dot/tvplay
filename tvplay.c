@@ -1443,6 +1443,19 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         }
     }
 
+    /* selaraskan URL dengan video yang benar-benar diputar: saat video diganti
+       lewat API di halaman watch, router YouTube TV tetap menunjuk video lama
+       (atau video berikutnya), sehingga status/hash jadi menyesatkan. */
+    if(ok && !strcmp(s.vid,id)){
+        char sexpr[512];
+        snprintf(sexpr,sizeof(sexpr),
+            "(function(){try{if((location.hash||'').indexOf('v=%s')>=0)return 'same';"
+            "history.replaceState(null,'','#/watch?v=%s&list=RD%s');return 'synced';}"
+            "catch(e){return String(e);}})()", id, id, id);
+        char *sr=eval_value(fd,sexpr,1500);
+        if(sr){ if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] hash sync: %s\n",sr); free(sr); }
+    }
+
     /* berhenti otomatis kalau pengguna kembali ke beranda */
     if(on_watch(&s)) install_back_guard(fd);
 
