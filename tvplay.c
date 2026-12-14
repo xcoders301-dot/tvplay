@@ -24,6 +24,7 @@ static const char *APP_ID = "xvvl3S1bvH.TizenBrewStandalone";
 static const char *LAST_VID_PATH = "/root/tv/data/last_vid";
 static const char *LOOP_PATH = "/root/tv/data/loop";
 static const char *LAST_POS_PATH = "/root/tv/data/last_pos";
+static const char *WATCH_PID_PATH = "/root/tv/data/watch.pid";
 static int SCAN_LO = 30000;
 static int SCAN_HI = 50000;
 static int SCAN_BATCH = 2048;
@@ -1045,6 +1046,7 @@ static void usage(void){
         "  tvplay ensure                Bangunkan webview (minimize), pulihkan video terakhir, resume, loop\n"
         "  tvplay front                 Paksa tampil ke depan (kill+launch, restore posisi) jika layar di beranda\n"
         "  tvplay watch [detik]         Pengawal: pulihkan otomatis kalau halaman reset/beranda, audio-only, loop hilang (default 5s)\n"
+        "  tvplay watch stop            Hentikan pengawal\n"
         "  tvplay status                Status player (vid/t/dur/paused/loop/vis/rs/title), 1 roundtrip\n"
         "  tvplay pause                 Pause\n"
         "  tvplay resume                Resume + wake screen + loop tersimpan\n"
@@ -1558,6 +1560,35 @@ static void sleep_poll(int interval_s){
     for(int i=0;i<interval_s*2 && !g_stop;i++) sleep_ms(500);
 }
 
+static pid_t watch_running_pid(void){
+    char b[32];
+    if(!read_small_file(WATCH_PID_PATH,b,sizeof(b))) return 0;
+    int pid=atoi(b);
+    if(pid<=0) return 0;
+    if(kill((pid_t)pid,0)!=0) return 0;
+    return (pid_t)pid;
+}
+
+static int cmd_watch_stop(void){
+    pid_t pid=watch_running_pid();
+    if(pid<=0){
+        unlink(WATCH_PID_PATH);
+        printf("watch: tidak sedang berjalan\n");
+        return 0;
+    }
+    if(kill(pid,SIGTERM)!=0){
+        fprintf(stderr,"error: gagal menghentikan watch (pid %d)\n",(int)pid);
+        return 1;
+    }
+    for(int i=0;i<30;i++){
+        sleep_ms(100);
+        if(kill(pid,0)!=0) break;
+    }
+    unlink(WATCH_PID_PATH);
+    printf("watch: dihentikan (pid %d)\n",(int)pid);
+    return 0;
+}
+
 /* pengawal otomatis. Halaman YouTube TV kadang reload sendiri (kembali ke
    beranda) sehingga video + loop hilang tanpa disentuh. watch memantau ringan
    (1 roundtrip CDP per interval) lalu:
@@ -1570,6 +1601,13 @@ static void sleep_poll(int interval_s){
 static int cmd_watch(int *fdp, int *portp, int interval_s){
     if(interval_s<2) interval_s=5;
     if(interval_s>3600) interval_s=3600;
+    pid_t other=watch_running_pid();
+    if(other>0 && other!=getpid()){
+        fprintf(stderr,"watch: sudah berjalan (pid %d) — hentikan dulu: tvplay watch stop\n",(int)other);
+        return 3;
+    }
+    { char pb[32]; snprintf(pb,sizeof(pb),"%d",(int)getpid()); write_small_file(WATCH_PID_PATH,pb); }
+
     struct sigaction sa; memset(&sa,0,sizeof(sa));
     sa.sa_handler=on_term;
     sigaction(SIGINT,&sa,NULL); sigaction(SIGTERM,&sa,NULL);
@@ -1671,6 +1709,8 @@ static int cmd_watch(int *fdp, int *portp, int interval_s){
         sleep_poll(interval_s);
     }
     fprintf(stderr,"[watch] berhenti (perbaikan=%d)\n", repairs);
+    { char pb[32]; snprintf(pb,sizeof(pb),"%d",(int)getpid()); char cb[32]; 
+      if(read_small_file(WATCH_PID_PATH,cb,sizeof(cb)) && atoi(cb)==(int)getpid()) unlink(WATCH_PID_PATH); (void)pb; }
     if(fd>=0){ close(fd); fd=-1; }
     *fdp=fd;
     return 0;
@@ -1841,6 +1881,8 @@ int main(int argc, char **argv){
     }
 
     /* volume/mute lewat UPnP (tidak perlu CDP/YouTube) */
+    if(!strcmp(cmd,"watch") && argi<argc && !strcmp(argv[argi],"stop")) return cmd_watch_stop();
+
     if(!strcmp(cmd,"vol")||!strcmp(cmd,"volume")) return cmd_vol(argc, argv, argi);
     if(!strcmp(cmd,"mute")) return cmd_mute(argc, argv, argi);
 
