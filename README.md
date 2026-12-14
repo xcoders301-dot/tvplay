@@ -9,6 +9,15 @@ buta.
 Satu-satunya klik UI adalah kartu *playback-preview* di beranda (dipakai untuk
 navigasi internal ke halaman watch tanpa reload halaman).
 
+## Pasang cepat (tanpa build)
+
+```bash
+curl -fL -o /usr/local/bin/tvplay \
+  https://github.com/xcoders301-dot/tvplay/releases/latest/download/tvplay
+chmod 755 /usr/local/bin/tvplay
+tvplay status
+```
+
 ## Build
 
 Binary statis aarch64, di-build di GitHub Actions (`.github/workflows/build-tvplay.yml`):
