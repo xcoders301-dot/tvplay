@@ -966,16 +966,19 @@ static int page_visible_try(int fd){
    jadi REST `visible` dipakai sebagai sumber kebenaran. */
 static int wake_screen(int *fdp, int *portp){
     int st=page_visible_try(*fdp);
-    int rv=app_visible_rest();
-    if(st==1 && rv!=0) return 0;
-    if(rv==0) fprintf(stderr,"[tvplay] app di background (REST visible=false) -> bawa ke depan\n");
-    else fprintf(stderr,"[tvplay] webview hidden (minimize) -> launch TizenBrew\n");
+    /* catatan: field `visible` REST tidak bisa dipercaya untuk TizenBrew
+       (selalu false walau app di layar), jadi hanya dipakai sebagai info debug */
+    if(st==1){
+        if(getenv("TVPLAY_DEBUG") && app_visible_rest()==0)
+            fprintf(stderr,"[tvplay] (info) REST visible=false, visibilityState=visible\n");
+        return 0;
+    }
+    fprintf(stderr,"[tvplay] webview hidden (minimize) -> launch TizenBrew\n");
     if(launch_tizenbrew()!=0) return -1;
     for(int i=0;i<50;i++){
         sleep_ms(160);
         st=page_visible_try(*fdp);
-        rv=app_visible_rest();
-        if(st==1 && rv!=0){ fprintf(stderr,"[tvplay] visible lagi (%d ms)\n", (i+1)*160); return 0; }
+        if(st==1){ fprintf(stderr,"[tvplay] visible lagi (%d ms)\n", (i+1)*160); return 0; }
         if(st<0 && (i%5)==4){ if(reconnect_cdp(fdp,portp)!=0 && portp) *portp=0; }
     }
     fprintf(stderr,"[tvplay] gagal membuat webview visible\n");
