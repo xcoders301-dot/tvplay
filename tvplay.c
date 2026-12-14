@@ -1175,6 +1175,30 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         sleep_ms(800);
     }
 
+    /* route-first: kalau masih di beranda, buka halaman watch DULU. Dulu loadVideoById
+       dipanggil saat UI di beranda -> video mulai "tak terlihat" lalu dianggap
+       audio-only dan memicu relaunch TizenBrew yang tidak perlu. */
+    {
+        char *h0 = eval_value(fd, "location.hash||''", 3000);
+        int hw = (h0 && strstr(h0,"watch")!=NULL);
+        if(h0) free(h0);
+        if(!hw){
+            fprintf(stderr,"[tvplay] buka route watch dulu (sebelum load)\n");
+            char ne[256];
+            snprintf(ne,sizeof(ne),"(function(){try{location.hash='#/watch?v=%s';return 'set';}catch(e){return String(e);}})()", id);
+            char *r0=eval_value(fd,ne,3000); if(r0) free(r0);
+            for(int i=0;i<8;i++){
+                sleep_ms(200);
+                if(picker_visible_cdp(fd)){ try_select_profile(fd); sleep_ms(600); break; }
+                char *h1=eval_value(fd,"location.hash||''",2000);
+                int w1=(h1 && strstr(h1,"watch")!=NULL);
+                if(h1) free(h1);
+                if(w1) break;
+            }
+            wait_for_player_api(fd, 3000);
+        }
+    }
+
     char expr[1024];
     snprintf(expr,sizeof(expr),
         "(function(){try{var g=window._yttv&&window._yttv.Gn;"
@@ -1220,6 +1244,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
 
     /* verifikasi adaptif: berhenti begitu yakin sudah main (bukan 5x sleep 2s) */
     pstate s; memset(&s,0,sizeof(s));
+    int recovered=0;   /* true kalau sempat reload/relaunch -> perlu cek stabilitas */
     const int waits[8]={0,180,300,450,650,850,1100,1400};
     double t1=0, prev_t=-1; int good=0; double delta=0;
     for(int i=0;i<8;i++){
@@ -1274,16 +1299,37 @@ static int cmd_play(int *fdp, int *portp, const char *query){
     if(!on_watch(&s)){
         double pos0 = (s.dur>1.0 && s.t>1.0)? s.t : 0.0;
         fprintf(stderr,"[tvplay] belum di route watch (hash=%s) -> navigasi murah\n", s.hash[0]?s.hash:"?");
-        /* murah: set route watch + load ulang. Jangan relaunch kalau tidak perlu. */
+        /* murah: set route watch + load ulang. Jangan relaunch kalau tidak perlu.
+           buffering butuh waktu: poll sampai ~4s, bukan 1 sampel 600ms. */
         if(load_at(fd,id,pos0)==0){
-            double tb=s.t; sleep_ms(600); read_state(fd,&s);
-            if(s.t-tb>0.15 && s.paused==0 && !strcmp(s.vid,id)){ delta=s.t-tb; good=1; }
+            double tb=s.t;
+            for(int i=0;i<10;i++){
+                sleep_ms(350);
+                if(read_state(fd,&s)<0) continue;
+                if(on_watch(&s) && s.paused==0 && s.t-tb>0.15 && !strcmp(s.vid,id)){ delta=s.t-tb; good=1; break; }
+                if(s.t>tb) tb=s.t;
+            }
         }
-        /* relaunch hanya last resort: video benar-benar tidak sehat */
+        /* masih rusak: reload halaman (murah, tanpa relaunch app) */
+        if(!good){
+            fprintf(stderr,"[tvplay] navigasi murah belum berhasil -> reload halaman\n");
+            recovered=1;
+            if(recover_reload(fd,id)==0){
+                double tb=s.t;
+                for(int i=0;i<10;i++){
+                    sleep_ms(400);
+                    if(read_state(fd,&s)<0) continue;
+                    if(on_watch(&s) && s.paused==0 && s.t-tb>0.15 && !strcmp(s.vid,id)){ delta=s.t-tb; good=1; break; }
+                    if(s.t>tb) tb=s.t;
+                }
+            }
+        }
+        /* relaunch hanya last resort: pemutar benar-benar tidak sehat */
         if(!good && (s.paused!=0 || s.rs<=1 || s.dur<60.0 || strcmp(s.vid,id)!=0)){
-            fprintf(stderr,"[tvplay] navigasi murah gagal -> relaunch (last resort)\n");
+            fprintf(stderr,"[tvplay] reload masih gagal -> relaunch (last resort)\n");
+            recovered=1;
             if(recover_foreground(&fd,portp,id,pos0)==0){
-                double tb=s.t; sleep_ms(600); read_state(fd,&s); delta=s.t-tb;
+                double tb=s.t; sleep_ms(700); read_state(fd,&s); delta=s.t-tb;
                 good=(!strcmp(s.vid,id) && s.dur>60.0 && delta>0.15 && s.paused==0);
             }
         }
@@ -1299,7 +1345,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
     /* deteksi "audio-only" (layar di beranda, suara tetap jalan):
        waktu maju tapi jumlah frame video tidak bertambah = video tidak tampil.
        Satu-satunya perbaikan yang terbukti: kill + launch ulang (cold start). */
-    if(ok && !getenv("TVPLAY_NOFRONT")){
+    if(ok && !getenv("TVPLAY_NOFRONT") && on_watch(&s)){
         long f1=s.frames; double f_t=s.t;
         sleep_ms(900);
         pstate s2; memset(&s2,0,sizeof(s2));
@@ -1308,7 +1354,22 @@ static int cmd_play(int *fdp, int *portp, const char *query){
             dt2=s2.t-f_t;
             if(f1>=0 && s2.frames>=0 && dt2>0.3) rate2=(double)(s2.frames-f1)/dt2;
         }
+        int lowfps_confirm=0;
         if(rate2>=0 && rate2<10.0){
+            /* konfirmasi: saat halaman baru load/buffering frame bisa 0 sesaat */
+            long f2=s2.frames; double ft2=s2.t; double rate3=-1;
+            sleep_ms(700);
+            pstate s2b; memset(&s2b,0,sizeof(s2b));
+            if(read_state(fd,&s2b)==0){
+                double dt3=s2b.t-ft2;
+                if(f2>=0 && s2b.frames>=0 && dt3>0.3) rate3=(double)(s2b.frames-f2)/dt3;
+            }
+            if(rate3<0 || rate3>=10.0){
+                fprintf(stderr,"[tvplay] frame rendah sementara (%.1f -> %.1f fps), abaikan\n", rate2, rate3);
+            } else lowfps_confirm=1;
+        }
+        if(lowfps_confirm){
+            recovered=1;
             fprintf(stderr,"[tvplay] t maju tapi laju frame rendah (%.1f fps, %ld->%ld) -> video tidak tampil\n", rate2, f1, s2.frames);
             if(recover_foreground(&fd,portp,id,s2.t)==0){
                 pstate s3; memset(&s3,0,sizeof(s3));
@@ -1339,6 +1400,39 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         if(read_state(fd,&sl)==0) s=sl;
     }
     loop_now = s.loop;
+
+    /* stabilitas: setelah recovery, webview YT kadang reload sendiri ke beranda
+       (insiden 2026-12-14). Tanpa daemon: cek singkat + sekali perbaikan murah. */
+    if(ok && recovered){
+        sleep_ms(1200);
+        pstate st2; memset(&st2,0,sizeof(st2));
+        if(read_state(fd,&st2)==0 && (!on_watch(&st2) || strcmp(st2.vid,id)!=0)){
+            double pos2=(st2.t>1.0)?st2.t:0.0;
+            fprintf(stderr,"[tvplay] pasca-recovery halaman reset (hash=%s vid=%s) -> pulihkan murah\n",
+                st2.hash[0]?st2.hash:"?", st2.vid[0]?st2.vid:"-");
+            if(load_at(fd,id,pos2)==0){
+                double tb=st2.t; int st_ok=0;
+                for(int i=0;i<8;i++){
+                    sleep_ms(400);
+                    if(read_state(fd,&st2)<0) continue;
+                    if(on_watch(&st2) && st2.paused==0 && st2.t-tb>0.15 && !strcmp(st2.vid,id)){
+                        delta=st2.t-tb; st_ok=1; break;
+                    }
+                    if(st2.t>tb) tb=st2.t;
+                }
+                ok=st_ok;
+            } else ok=0;
+            s=st2;
+            if((OPT_LOOP==1 || (OPT_LOOP<0 && saved_loop()==1)) && s.loop!=1){
+                apply_loop(fd, 1);
+                read_state(fd,&s);
+            }
+            loop_now=s.loop;
+        }
+    }
+
+    /* simpan posisi terakhir (dipakai ensure/front/play berikutnya) */
+    if(s.t>0.5){ char pb[32]; snprintf(pb,sizeof(pb),"%.1f",s.t); write_small_file(LAST_POS_PATH,pb); }
 
     printf("OK=%s vid=%s t=%.1f dur=%.1f paused=%s delta=%.1f loop=%s title=%s\n",
         ok?"true":"false", s.vid, s.t, s.dur, (s.paused==1?"true":(s.paused==0?"false":"unknown")), delta,
@@ -1419,7 +1513,7 @@ static int recover_reload(int fd, const char *id){
 /* paksa app tampil ke depan: kill + launch ulang (satu-satunya cara yang bekerja
    saat app "audio-only" di background), lalu load video lagi dari posisi terakhir. */
 static int recover_foreground(int *fdp, int *portp, const char *id, double pos){
-    fprintf(stderr,"[tvplay] video tidak tampil (audio-only) -> restart app ke depan\n");
+    fprintf(stderr,"[tvplay] pemutar tidak sehat -> restart app ke depan (last resort)\n");
     char *tok=read_token();
     if(!tok) return -1;
     char auth[1200]; snprintf(auth,sizeof(auth),"Bearer %s", tok); free(tok);
@@ -1533,7 +1627,7 @@ static int cmd_ensure(int *fdp){
     read_state(fd,&s);
     double delta=s.t-t1;
 
-    if(delta>0.15 && !getenv("TVPLAY_NOFRONT") && s.vid[0]){
+    if(delta>0.15 && !getenv("TVPLAY_NOFRONT") && s.vid[0] && on_watch(&s)){
         long f1=s.frames; double f_t=s.t;
         sleep_ms(900);
         pstate s2; memset(&s2,0,sizeof(s2));
