@@ -771,6 +771,25 @@ static int plane_visible(int fd, double *pos){
 }
 
 /* halaman player sebenarnya (bukan beranda/preview): hash berisi "watch" */
+/* Pengguna menekan BACK dari player. Pemutaran yang dimulai lewat API player
+   (loadVideoById dari luar UI) tidak dihentikan oleh YouTube TV saat route watch
+   ditinggalkan: audio dipindah ke latar belakang dan terus berbunyi di beranda.
+   Penjaga berikut menghentikan pemutaran begitu hash bukan route watch lagi.
+   Murni JS di dalam halaman (bukan daemon/proses) dan hilang saat halaman reload. */
+static void install_back_guard(int fd){
+    static const char *js =
+        "(function(){if(window.__tvpl)return 'y';"
+        "var s=function(){if((location.hash||'').indexOf('watch')>=0)return;"
+        "try{var g=window._yttv&&window._yttv.Gn;"
+        "if(g){if(g.pauseVideo)g.pauseVideo();if(g.stopVideo)g.stopVideo();}}catch(e){}"
+        "var v=document.querySelectorAll('video');"
+        "for(var i=0;i<v.length;i++){try{v[i].pause();}catch(e){}}}"
+        ";window.__tvpl=s;window.addEventListener('hashchange',s);"
+        "window.addEventListener('popstate',s);return 'ok';})()";
+    char *r=eval_value(fd,js,1500);
+    if(r) free(r);
+}
+
 static int on_watch(const pstate *s){ return s && strstr(s->hash,"watch")!=NULL; }
 
 /* route watch DAN elemen YTLR-WATCH benar-benar terpasang di layar */
@@ -1421,6 +1440,9 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         }
     }
 
+    /* berhenti otomatis kalau pengguna kembali ke beranda */
+    if(on_watch(&s)) install_back_guard(fd);
+
     /* simpan posisi terakhir (dipakai ensure/front/play berikutnya) */
     if(s.t>0.5){ char pb[32]; snprintf(pb,sizeof(pb),"%.1f",s.t); write_small_file(LAST_POS_PATH,pb); }
 
@@ -1639,6 +1661,7 @@ static int cmd_ensure(int *fdp){
     if((OPT_LOOP==1 || (OPT_LOOP<0 && saved_loop()==1)) && s.loop!=1){
         apply_loop(fd, 1); read_state(fd,&s);
     }
+    if(on_watch(&s)) install_back_guard(fd);
 
     printf("OK=%s vis=%s vid=%s t=%.1f dur=%.1f paused=%s loop=%s\n",
         (delta>0.3?"true":"false"), s.vis, s.vid, s.t, s.dur,
