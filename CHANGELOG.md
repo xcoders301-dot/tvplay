@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.0.5 — 2026-12-15
+
+### Perubahan
+
+- **Fitur `pick <N>` / `play -n|--result <N>` dihapus.** Urutan kartu hasil
+  pencarian di YouTube TV tidak bisa dipetakan secara andal ke nomor baris
+  visual grid (urutan DOM berbeda-beda, termasuk kartu Shorts), sehingga opsi
+  pemilih hasil lebih baik dihilangkan. `tvplay play "<judul|id|url>"`
+  kembali ke perilaku semula: selalu membuka **kartu hasil teratas**
+  (kiri-atas), tanpa indeks, scroll khusus, atau fokus Arrow tambahan.
+- `next` / `prev` tetap tersedia; repeat dimatikan saat perpindahan lalu
+  dipulihkan seperti sebelumnya.
+
+### Build
+
+- Commit `e0cc0a8`, GitHub Actions run `49373236229` (sukses). Binary aarch64
+  statis dipasang di `/usr/local/bin/tvplay` dengan hash
+  `sha256 c61ca9683fd4ef5cd5838fb1bd0f43c8c7158a11aa0aa201fb842d5c86843504`.
+
 ## v1.0.4 — 2026-12-14
 
 ### Perbaikan

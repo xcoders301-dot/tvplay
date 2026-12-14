@@ -87,6 +87,9 @@ paused=false loop=true`.
   menyalakan TizenBrew.
 - **Tanpa watcher/daemon.** Tidak ada proses yang tersisa setelah perintah
   selesai; andalkan `play -r` untuk loop.
+- **Pencarian selalu memakai hasil teratas.** Tidak ada opsi nomor hasil
+  (`-n`/`--result`/`pick` sudah dihapus di v1.0.5 karena urutan grid YouTube
+  TV tidak bisa dipetakan andal ke nomor baris).
 
 ## Verifikasi
 
@@ -118,4 +121,4 @@ paused=false loop=true`.
 
 ## Riwayat
 
-Lihat [`CHANGELOG.md`](CHANGELOG.md). Rilis saat ini: **v1.0.3** (hardening).
+Lihat [`CHANGELOG.md`](CHANGELOG.md). Rilis saat ini: **v1.0.5** (fitur pemilih hasil dihapus; kembali ke hasil teratas).
