@@ -2982,25 +2982,60 @@ static int cmd_nextprev(int fd, int is_next){
     pstate before; memset(&before,0,sizeof(before));
     read_state(fd,&before);
 
-    char expr[640];
+    char expr[760];
     int clicked=0;
-    for(int attempt=0; attempt<2 && !clicked; attempt++){
-        snprintf(expr,sizeof(expr),
-            "(function(){var lab='%s';"
-            "var btn=Array.from(document.querySelectorAll('[aria-label=\"'+lab+'\"]')).find(function(b){var r=b.getBoundingClientRect();return r.width>0&&r.height>0;});"
-            "if(!btn) return JSON.stringify({ok:false,err:'no_button'});"
-            "var r=btn.getBoundingClientRect();"
-            "return JSON.stringify({ok:true,x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)});"
-            "})()", label);
-        char *r=eval_value(fd,expr,4000);
+
+    /* helper: deteksi tombol transport yang siap diklik (terlihat, bukan aria-hidden) */
+    snprintf(expr,sizeof(expr),
+        "(function(){var lab='%s';"
+        "var btn=Array.from(document.querySelectorAll('[aria-label=\"'+lab+'\"]')).find(function(b){"
+        "  var r=b.getBoundingClientRect(); if(!(r.width>0&&r.height>0)) return false;"
+        "  if(b.getAttribute('aria-hidden')==='true') return false;"
+        "  return true;"
+        "});"
+        "if(!btn) return JSON.stringify({ok:false,err:'no_button'});"
+        "var r=btn.getBoundingClientRect();"
+        "return JSON.stringify({ok:true,x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)});"
+        "})()", label);
+
+    char *r=eval_value(fd,expr,4000);
+    int found = (r && strstr(r,"\"ok\":true")) ? 1 : 0;
+    if(r) free(r);
+
+    if(!found){
+        /* tombol belum ada/terlihat: scroll kebawah 1x untuk memunculkan, lalu deteksi ulang */
+        fprintf(stderr,"[tvplay] tombol %s belum terlihat, scroll kebawah 1x lalu coba lagi\n", label);
+        char *kd=cdp_call(fd,"Input.dispatchKeyEvent",
+            "{\"type\":\"keyDown\",\"key\":\"ArrowDown\",\"code\":\"ArrowDown\",\"windowsVirtualKeyCode\":40,\"nativeVirtualKeyCode\":40}",3000);
+        if(kd) free(kd);
+        char *ku=cdp_call(fd,"Input.dispatchKeyEvent",
+            "{\"type\":\"keyUp\",\"key\":\"ArrowDown\",\"code\":\"ArrowDown\",\"windowsVirtualKeyCode\":40,\"nativeVirtualKeyCode\":40}",3000);
+        if(ku) free(ku);
+        sleep_ms(800);
+        char *r2=eval_value(fd,expr,4000);
+        found = (r2 && strstr(r2,"\"ok\":true")) ? 1 : 0;
+        if(r2) free(r2);
+    }
+
+    if(found){
+        /* munculkan kontrol (scroll kebawah 1x) lalu tekan tombol sesuai perintah */
+        char *kd=cdp_call(fd,"Input.dispatchKeyEvent",
+            "{\"type\":\"keyDown\",\"key\":\"ArrowDown\",\"code\":\"ArrowDown\",\"windowsVirtualKeyCode\":40,\"nativeVirtualKeyCode\":40}",3000);
+        if(kd) free(kd);
+        char *ku=cdp_call(fd,"Input.dispatchKeyEvent",
+            "{\"type\":\"keyUp\",\"key\":\"ArrowDown\",\"code\":\"ArrowDown\",\"windowsVirtualKeyCode\":40,\"nativeVirtualKeyCode\":40}",3000);
+        if(ku) free(ku);
+        sleep_ms(500);
+        /* baca posisi terbaru lalu klik */
+        char *r3=eval_value(fd,expr,4000);
         int x=0,y=0;
-        if(r){
-            if(strstr(r,"\"ok\":true")){
-                const char *px=strstr(r,"\"x\":"); const char *py=strstr(r,"\"y\":");
+        if(r3){
+            if(strstr(r3,"\"ok\":true")){
+                const char *px=strstr(r3,"\"x\":"); const char *py=strstr(r3,"\"y\":");
                 if(px) x=atoi(px+4);
                 if(py) y=atoi(py+4);
             }
-            free(r);
+            free(r3);
         }
         if(x>0 && y>0){
             char p[256];
@@ -3011,13 +3046,7 @@ static int cmd_nextprev(int fd, int is_next){
             snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":0,\"buttons\":0,\"type\":\"mouseReleased\"}",x,y);
             mr=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(mr) free(mr);
             clicked=1;
-            printf("{\"ok\":true,\"via\":\"transport_button\",\"label\":\"%s\",\"x\":%d,\"y\":%d,\"attempt\":%d}\n", label, x, y, attempt+1);
-        } else if(attempt==0){
-            /* tombol belum ada: scroll kebawah 1x untuk memunculkan kontrol, lalu coba lagi */
-            fprintf(stderr,"[tvplay] tombol %s belum terlihat, scroll kebawah 1x lalu coba lagi\n", label);
-            char *sr=eval_value(fd,"(function(){try{window.scrollBy(0,500);window.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',code:'ArrowDown',keyCode:40,which:40,bubbles:true}));return '1';}catch(e){return '0';}})()",3000);
-            if(sr) free(sr);
-            sleep_ms(700);
+            printf("{\"ok\":true,\"via\":\"transport_button\",\"label\":\"%s\",\"x\":%d,\"y\":%d}\n", label, x, y);
         }
     }
 
