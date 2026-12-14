@@ -1375,7 +1375,13 @@ static int cmd_play(int *fdp, int *portp, const char *query){
     if(read_state(fd,&s0)==0 && on_watch(&s0) && strcmp(s0.vid,id)!=0){
         fprintf(stderr,"[tvplay] halaman watch memutar video lain (%s) -> judul/metadata tidak sinkron, ulang navigasi dari beranda\n", s0.vid);
         from_watch=1;
-        if(leave_watch(fd)==0) fprintf(stderr,"[tvplay] keluar dari halaman watch (tidak perlu splash)\n");
+        if(leave_watch(fd)==0){
+            if(getenv("TVPLAY_DEBUG")){
+                char *h=eval_value(fd,"location.hash||'-'",3000);
+                fprintf(stderr,"[tvplay] keluar dari halaman watch (hash=%s)\n", h?h:"?");
+                if(h) free(h);
+            } else fprintf(stderr,"[tvplay] keluar dari halaman watch (tidak perlu splash)\n");
+        }
     }
 
     /* route-first: kalau belum benar-benar di halaman watch, buka via navigasi
@@ -2125,8 +2131,15 @@ static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
     int wl=(int)strlen(want);
     int dbg=getenv("TVPLAY_DEBUG")!=NULL;
     double t0=dbg?now_ms():0.0;
-    if(kb_fetch(fd,map,sizeof(map))!=0) return -1;
-    if(!kb_has(map,"TELUSURI")) return -1;
+    int got_map=0;
+    for(int i=0;i<3 && !got_map;i++){
+        if(i) sleep_ms(300);
+        if(kb_fetch(fd,map,sizeof(map))==0 && kb_has(map,"TELUSURI")) got_map=1;
+    }
+    if(!got_map){
+        if(dbg) fprintf(stderr,"[tvplay] pencarian: papan tombol tidak terbaca (timeout)\n");
+        return -1;
+    }
     kb_clear(fd,map,sizeof(map));
     int k=0;
     for(const char *p=q; *p && k<wl; p++){
