@@ -1966,9 +1966,9 @@ static int kb_type(int fd, const char *q){
     kb_clear(fd,map,sizeof(map));
     for(const char *p=q;*p;p++){
         unsigned char c=(unsigned char)*p;
-        char label[2]={0,0};
+        char label[16]={0};
         int switched=0;
-        if(c==' '){ strcpy(label,"SPASI"); }
+        if(c==' '){ snprintf(label,sizeof(label),"SPASI"); }
         else if(isalpha(c)){ label[0]=(char)toupper(c); }
         else if(isdigit(c)){
             label[0]=(char)c;
