@@ -1464,12 +1464,15 @@ static void usage(void){
     fprintf(stderr,
         "tvplay - kendali YouTube TV (CDP, tanpa UI)\n\n"
         "Pemakaian:\n"
-        "  tvplay play [-r] <judul|id|url>  Cari & putar video (-r/--repeat = loop on)\n"
+        "  tvplay play [-r] [-n N] <judul|id|url>  Cari & putar video (-r loop, -n hasil ke-N)\n"
         "  tvplay ensure                Bangunkan webview (minimize), pulihkan video terakhir, resume, loop\n"
         "  tvplay front                 Paksa tampil ke depan (kill+launch, restore posisi) jika layar di beranda\n"
         "  tvplay watch [detik]         Pengawal: pulihkan otomatis kalau halaman reset/beranda, audio-only, loop hilang (default 5s)\n"
         "  tvplay watch stop            Hentikan pengawal\n"
         "  tvplay status                Status player (vid/t/dur/paused/loop/vis/rs/title), 1 roundtrip\n"
+        "  tvplay next                  Video berikutnya (repeat off sementara, lalu on lagi)\n"
+        "  tvplay prev                  Video sebelumnya (repeat off sementara, lalu on lagi)\n"
+        "  tvplay pick <N>              Pilih hasil pencarian ke-N (kembali ke hasil, tanpa ketik ulang)\n"
         "  tvplay pause                 Pause\n"
         "  tvplay resume                Resume + wake screen + loop tersimpan\n"
         "  tvplay stop                  Stop\n"
@@ -1487,12 +1490,10 @@ static void usage(void){
         "  TVPLAY_REPEAT  overrides 1/0 untuk loop otomatis saat play/ensure\n\n"
         "Contoh:\n"
         "  tvplay play -r cuma kamu versi reggae\n"
-        "  tvplay ensure\n"
-        "  tvplay Xt0pDDsdbzw\n"
-        "  tvplay vol 10\n"
-        "  tvplay repeat on\n"
-        "  tvplay seek -12\n"
-        "  tvplay back 12\n");
+        "  tvplay play -n 2 suara marmut\n"
+        "  tvplay next\n"
+        "  tvplay pick 3\n"
+        "  tvplay vol 10\n");
 }
 
 static int cmd_status(int fd){
@@ -1594,6 +1595,8 @@ static int leave_watch(int fd){
 static const char *g_query_text = NULL;
 /* id video yang benar-benar dibuka (bisa beda upload dari id yang diminta) */
 static char g_last_open_vid[16] = {0};
+/* indeks hasil pencarian yang dipilih (1-based; default 1 = baris/kartu teratas) */
+static int g_result_index = 1;
 
 static int cmd_play(int *fdp, int *portp, const char *query){
     int fd=*fdp;
@@ -2600,20 +2603,21 @@ static int ensure_home(int fd){
     return -1;
 }
 
-/* Ketuk hasil pencarian PALING ATAS (baris pertama, paling kiri). Tidak ada
-   patokan videoId: YouTube sering menampilkan upload lain untuk judul yang
-   sama, dan mencocokkan id membuat pencarian "berhasil" tapi tidak memutar
-   apa pun. Hasil playlist/Mix (href memuat list=) dihindari kalau ada video
-   tunggal. Hasil di luar layar diklik lewat JS (navigasi internal, tanpa
-   reload halaman). */
-static int pick_result_any(int fd, int tries, int delay_ms, char *outid, size_t cap){
+/* Ketuk hasil pencarian ke-N (1-based, urutan atas-ke-bawah lalu kiri-ke-kanan).
+   Default N=1 = kartu paling atas. Tidak ada patokan videoId: YouTube sering
+   menampilkan upload lain untuk judul yang sama. */
+static int pick_result_any(int fd, int tries, int delay_ms, char *outid, size_t cap, int pick_index){
     if(outid && cap) outid[0]=0;
+    if(pick_index < 1) pick_index = 1;
     for(int i=0;i<tries;i++){
         if(i) sleep_ms(delay_ms);
         /* Kartu hasil YouTube TV TIDAK punya a[href] (terverifikasi), jadi
-           dipilih lewat koordinat: kartu paling atas, lalu paling kiri. */
-        char *r=eval_value(fd,
-            "(function(){var ls=document.querySelectorAll('yt-lockup-view-model'),best=null,n=0;"
+           dipilih lewat koordinat. Kumpulkan semua kartu yang terlihat,
+           urutkan atas-ke-bawah lalu kiri-ke-kanan, pilih index ke-N. */
+        char expr[1600];
+        snprintf(expr,sizeof(expr),
+            "(function(){var want=%d;var ls=document.querySelectorAll('yt-lockup-view-model');"
+            "var items=[];"
             "for(var i=0;i<ls.length;i++){var e=ls[i],b=e.getBoundingClientRect();"
             "if(b.width<300||b.height<180)continue;"
             "var cx=Math.round(b.left+b.width/2);"
@@ -2621,17 +2625,27 @@ static int pick_result_any(int fd, int tries, int delay_ms, char *outid, size_t 
             "if(cy<170||cy>1030||cx<40||cx>1880)continue;"
             "var el=document.elementFromPoint(cx,cy);"
             "if(!el||!(el===e||e.contains(el)))continue;"
-            "n++;"
-            "if(!best||cy<best.y-40||(Math.abs(cy-best.y)<=40&&cx<best.x))best={x:cx,y:cy};}"
-            "return best?JSON.stringify({x:best.x,y:best.y,n:n}):JSON.stringify({n:n});})()",2500);
+            "items.push({x:cx,y:cy});}"
+            "items.sort(function(a,b){if(Math.abs(a.y-b.y)>40) return a.y-b.y; return a.x-b.x;});"
+            "if(items.length===0) return JSON.stringify({n:0});"
+            "var idx=Math.min(want,items.length)-1;"
+            "var p=items[idx];"
+            "return JSON.stringify({x:p.x,y:p.y,n:items.length,idx:idx+1});})()", pick_index);
+        char *r=eval_value(fd, expr, 2500);
         if(!r) continue;
         const char *px=strstr(r,"\"x\":"); const char *py=strstr(r,"\"y\":");
-        int x=0,y=0;
+        const char *pn=strstr(r,"\"n\":"); const char *pi=strstr(r,"\"idx\":");
+        int x=0,y=0,n=0,idx=0;
         if(px&&py){ x=atoi(px+4); y=atoi(py+4); }
+        if(pn) n=atoi(pn+4);
+        if(pi) idx=atoi(pi+5);
         free(r);
         if(x>0&&y>0){
-            fprintf(stderr,"[tvplay] klik kartu hasil teratas di (%d,%d)\n", x, y);
-            g_tap_site="hasil-teratas"; cdp_tap(fd,x,y);
+            if(n>0 && pick_index>n)
+                fprintf(stderr,"[tvplay] hasil cuma %d kartu, pakai kartu terakhir (#%d) di (%d,%d)\n", n, idx, x, y);
+            else
+                fprintf(stderr,"[tvplay] klik kartu hasil #%d/%d di (%d,%d)\n", idx>0?idx:pick_index, n, x, y);
+            g_tap_site="hasil"; cdp_tap(fd,x,y);
             return 0;
         }
     }
@@ -2672,19 +2686,19 @@ static int open_watch_search(int fd, const char *id, const char *query){
             if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] pencarian: gagal menjalankan pencarian\n");
             continue;
         }
-        /* tidak ada patokan videoId: putar hasil teratas.
+        /* tidak ada patokan videoId: putar hasil pilihan (default #1 = teratas).
            Hasil pencarian YouTube TV baru ter-render ~3-4 detik setelah
            submit, jadi tunggu sampai ~10 detik sebelum menyerah. */
         char gotid[16]={0};
         /* Poll cepat: hasil biasanya muncul ~1-3s setelah submit. Interval 120ms
            (dulu 400ms) supaya klik terjadi segera setelah kartu ter-render, tanpa
            memangkas window total (~7.2s). */
-        if(pick_result_any(fd,60,120,gotid,sizeof(gotid))>=0 && wait_watch_any(fd)==0){
+        if(pick_result_any(fd,60,120,gotid,sizeof(gotid),g_result_index)>=0 && wait_watch_any(fd)==0){
             pstate st; memset(&st,0,sizeof(st));
             if(read_state(fd,&st)==0 && on_watch(&st) && st.vid[0])
                 snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",st.vid);
-            fprintf(stderr,"[tvplay] watch dibuka via hasil pencarian teratas (%s, tanpa reload)\n",
-                    g_last_open_vid[0]?g_last_open_vid:"?");
+            fprintf(stderr,"[tvplay] watch dibuka via hasil pencarian #%d (%s, tanpa reload)\n",
+                    g_result_index, g_last_open_vid[0]?g_last_open_vid:"?");
             return 0;
         }
         /* pencarian bisa belum benar-benar dijalankan (belum ada hasil):
@@ -2697,12 +2711,12 @@ static int open_watch_search(int fd, const char *id, const char *query){
                 sleep_ms(300);
             }
         }
-        if(pick_result_any(fd,30,120,gotid,sizeof(gotid))>=0 && wait_watch_any(fd)==0){
+        if(pick_result_any(fd,30,120,gotid,sizeof(gotid),g_result_index)>=0 && wait_watch_any(fd)==0){
             pstate st; memset(&st,0,sizeof(st));
             if(read_state(fd,&st)==0 && on_watch(&st) && st.vid[0])
                 snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",st.vid);
-            fprintf(stderr,"[tvplay] watch dibuka via hasil pencarian teratas (%s, tanpa reload)\n",
-                    g_last_open_vid[0]?g_last_open_vid:"?");
+            fprintf(stderr,"[tvplay] watch dibuka via hasil pencarian #%d (%s, tanpa reload)\n",
+                    g_result_index, g_last_open_vid[0]?g_last_open_vid:"?");
             return 0;
         }
         if(getenv("TVPLAY_DEBUG")){
@@ -2968,6 +2982,121 @@ static int cmd_simple(int fd, const char *js, const char *label){
     printf("%s\n", res); free(res); return 0;
 }
 
+/* next/prev: repeat off sebelum eksekusi, on lagi setelah selesai (permintaan user). */
+static int cmd_nextprev(int fd, int is_next){
+    int prev_loop = saved_loop();
+    if(prev_loop < 0) prev_loop = 1; /* default aman: nyalakan lagi */
+    fprintf(stderr,"[tvplay] repeat off -> %s -> repeat on\n", is_next?"next":"prev");
+    apply_loop(fd,0);
+    write_small_file(LOOP_PATH,"0");
+
+    const char *fn = is_next ? "nextVideo" : "previousVideo";
+    char expr[512];
+    snprintf(expr,sizeof(expr),
+        "(function(){try{var g=window._yttv&&window._yttv.Gn;if(!g||typeof g.%s!=='function') return JSON.stringify({ok:false,err:'no %s'});"
+        "g.%s(); return JSON.stringify({ok:true,via:'%s'});"
+        "}catch(e){return JSON.stringify({ok:false,err:String(e).slice(0,120)});}})()",
+        fn, fn, fn, fn);
+    char *r=eval_value(fd,expr,4000);
+    if(!r){ fprintf(stderr,"error: %s gagal\n", fn); apply_loop(fd,1); write_small_file(LOOP_PATH,"1"); return 1; }
+    printf("%s\n", r);
+    int ok=json_ok(r); free(r);
+
+    /* tunggu transisi video */
+    for(int i=0;i<10;i++){
+        sleep_ms(400);
+        pstate s; memset(&s,0,sizeof(s));
+        if(read_state(fd,&s)==0 && !s.paused && s.t>0.2 && s.dur>1.0) break;
+    }
+    pstate s; memset(&s,0,sizeof(s));
+    if(read_state(fd,&s)==0)
+        printf("vid=%s t=%.1f dur=%.1f paused=%s title=%s\n", s.vid, s.t, s.dur,
+            (s.paused==1?"true":(s.paused==0?"false":"unknown")), s.title);
+
+    /* selesai -> repeat on lagi */
+    apply_loop(fd,1);
+    write_small_file(LOOP_PATH,"1");
+    printf("{\"repeat_restored\":true,\"prev_repeat\":%s}\n", prev_loop?"true":"false");
+    return ok?0:1;
+}
+
+/* pilih kartu hasil pencarian ke-N tanpa mengetik ulang.
+   Kalau sedang di halaman watch, BACK ke halaman hasil pencarian dulu. */
+static int cmd_pick(int fd, int n){
+    if(n < 1) n = 1;
+    pstate s; memset(&s,0,sizeof(s));
+    if(read_state(fd,&s)!=0){ fprintf(stderr,"error: gagal baca status\n"); return 1; }
+
+    if(on_watch(&s)){
+        fprintf(stderr,"[tvplay] kembali ke hasil pencarian (tanpa ketik ulang)...\n");
+        /* BACK dari watch biasanya kembali ke #/search?... */
+        send_back_key(fd);
+        int on_search=0;
+        for(int i=0;i<20;i++){
+            sleep_ms(250);
+            pstate t; memset(&t,0,sizeof(t));
+            if(read_state(fd,&t)!=0) continue;
+            if(!on_watch(&t) && strstr(t.hash,"search")){ on_search=1; break; }
+            if(!on_watch(&t) && !strcmp(t.hash,"#/")){ /* overshoot ke beranda */ break; }
+        }
+        if(!on_search){
+            /* coba sekali lagi: mungkin masih watch */
+            memset(&s,0,sizeof(s)); read_state(fd,&s);
+            if(on_watch(&s)){
+                send_back_key(fd);
+                for(int i=0;i<20;i++){
+                    sleep_ms(250);
+                    pstate t; memset(&t,0,sizeof(t));
+                    if(read_state(fd,&t)!=0) continue;
+                    if(!on_watch(&t) && strstr(t.hash,"search")){ on_search=1; break; }
+                    if(!on_watch(&t) && !strcmp(t.hash,"#/")) break;
+                }
+            } else {
+                /* sudah di non-watch; cek apakah search */
+                if(strstr(s.hash,"search")) on_search=1;
+            }
+        }
+        if(!on_search){
+            /* cek status terakhir */
+            pstate t; memset(&t,0,sizeof(t)); read_state(fd,&t);
+            if(strstr(t.hash,"search")) on_search=1;
+            else {
+                fprintf(stderr,"error: tidak bisa kembali ke hasil pencarian (hash=%s). Jalankan play dengan query.\n", t.hash[0]?t.hash:"?");
+                return 1;
+            }
+        }
+        /* beri waktu hasil render */
+        sleep_ms(400);
+    } else if(!strstr(s.hash,"search")){
+        fprintf(stderr,"error: bukan di halaman hasil pencarian (hash=%s). Jalankan play dulu.\n", s.hash[0]?s.hash:"?");
+        return 1;
+    }
+
+    char gotid[16]={0};
+    if(pick_result_any(fd,40,150,gotid,sizeof(gotid),n)<0){
+        fprintf(stderr,"error: tidak menemukan kartu hasil #%d\n", n);
+        return 1;
+    }
+    if(wait_watch_any(fd)!=0){
+        fprintf(stderr,"error: kartu diklik tapi halaman watch tidak terbuka\n");
+        return 1;
+    }
+    pstate st; memset(&st,0,sizeof(st));
+    if(read_state(fd,&st)==0 && on_watch(&st) && st.vid[0])
+        snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",st.vid);
+    /* tunggu player jalan */
+    for(int i=0;i<10;i++){
+        sleep_ms(300);
+        read_state(fd,&st);
+        if(!st.paused && st.t>0.2 && st.dur>1.0) break;
+    }
+    /* pastikan loop on sesuai preferensi tersimpan */
+    if(saved_loop()==1) apply_loop(fd,1);
+    printf("OK=true vid=%s t=%.1f dur=%.1f paused=%s pick=%d title=%s\n",
+        st.vid, st.t, st.dur, (st.paused==1?"true":(st.paused==0?"false":"unknown")), n, st.title);
+    return 0;
+}
+
 static int cmd_repeat(int fd, int argc, char **argv, int argi){
     const char *mode = (argi < argc) ? argv[argi] : "get";
     pstate s; memset(&s,0,sizeof(s));
@@ -3096,7 +3225,9 @@ static int cmd_needs_cdp(const char *cmd){
            !strcmp(cmd,"front")||!strcmp(cmd,"watch")||!strcmp(cmd,"repeat")||
            !strcmp(cmd,"loop")||!strcmp(cmd,"seek")||!strcmp(cmd,"pause")||
            !strcmp(cmd,"stop")||!strcmp(cmd,"back")||!strcmp(cmd,"rewind")||
-           !strcmp(cmd,"fwd")||!strcmp(cmd,"forward")||!strcmp(cmd,"ff");
+           !strcmp(cmd,"fwd")||!strcmp(cmd,"forward")||!strcmp(cmd,"ff")||
+           !strcmp(cmd,"next")||!strcmp(cmd,"prev")||!strcmp(cmd,"previous")||
+           !strcmp(cmd,"pick");
 }
 
 int main(int argc, char **argv){
@@ -3119,9 +3250,12 @@ int main(int argc, char **argv){
            !strcmp(argv[1],"seek")||!strcmp(argv[1],"back")||!strcmp(argv[1],"rewind")||
            !strcmp(argv[1],"fwd")||!strcmp(argv[1],"forward")||!strcmp(argv[1],"ff")||
            !strcmp(argv[1],"ensure")||!strcmp(argv[1],"wake")||!strcmp(argv[1],"front")||
-           !strcmp(argv[1],"watch")){
+           !strcmp(argv[1],"watch")||!strcmp(argv[1],"next")||!strcmp(argv[1],"prev")||!strcmp(argv[1],"previous")||
+           !strcmp(argv[1],"pick")||!strcmp(argv[1],"result")||!strcmp(argv[1],"pilih")){
             cmd=argv[1]; argi=2;
             if(!strcmp(cmd,"wake")) cmd="ensure";
+            if(!strcmp(cmd,"previous")) cmd="prev";
+            if(!strcmp(cmd,"result")||!strcmp(cmd,"pilih")) cmd="pick";
         } else {
             /* treat all args as query */
             cmd="play"; argi=1;
@@ -3154,12 +3288,17 @@ int main(int argc, char **argv){
     if(!strcmp(cmd,"vol")||!strcmp(cmd,"volume")) return cmd_vol(argc, argv, argi);
     if(!strcmp(cmd,"mute")) return cmd_mute(argc, argv, argi);
 
-    /* flag play: -r/--repeat/--loop */
+    /* flag play/watch: -r/--repeat/--loop, -n/--result <N> */
     if(!strcmp(cmd,"play")||!strcmp(cmd,"watch")){
         int w=argi;
         for(int i=argi;i<argc;i++){
             if(!strcmp(argv[i],"-r")||!strcmp(argv[i],"--repeat")||!strcmp(argv[i],"--loop")){
                 OPT_LOOP=1;
+            } else if((!strcmp(argv[i],"-n")||!strcmp(argv[i],"--result")||!strcmp(argv[i],"--pick")) && i+1<argc){
+                g_result_index = atoi(argv[++i]);
+                if(g_result_index < 1) g_result_index = 1;
+            } else if(!strncmp(argv[i],"--result=",9)){
+                g_result_index = atoi(argv[i]+9); if(g_result_index < 1) g_result_index = 1;
             } else {
                 argv[w++]=argv[i];
             }
@@ -3188,14 +3327,14 @@ int main(int argc, char **argv){
         }
     }
 
-    int auto_launch = (!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"resume")||!strcmp(cmd,"front")||!strcmp(cmd,"watch"));
+    int auto_launch = (!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"resume")||!strcmp(cmd,"front")||!strcmp(cmd,"watch")||!strcmp(cmd,"next")||!strcmp(cmd,"prev")||!strcmp(cmd,"pick"));
     if(fd<0) fd=connect_cdp(auto_launch);
     if(fd<0){ if(!strcmp(cmd,"watch")) watch_pid_clear(getpid()); return 1; }
     if(port<=0) port=get_port();
     TMARK("main:get_port");
 
     /* minimize = webview hidden: bangunkan dulu untuk perintah yang butuh playback */
-    if(!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"resume")||!strcmp(cmd,"watch")){
+    if(!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"resume")||!strcmp(cmd,"watch")||!strcmp(cmd,"next")||!strcmp(cmd,"prev")||!strcmp(cmd,"pick")){
         if(wake_screen(&fd,&port)!=0){
             fprintf(stderr,"error: gagal membangunkan webview (minimize?)\n");
             if(!strcmp(cmd,"watch")) watch_pid_clear(getpid());
@@ -3204,7 +3343,7 @@ int main(int argc, char **argv){
     }
 
     /* play/ensure: pastikan modul YouTube aktif (bisa klik kartu TizenTube) */
-    if(!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"watch")){
+    if(!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"watch")||!strcmp(cmd,"next")||!strcmp(cmd,"prev")||!strcmp(cmd,"pick")){
         if(ensure_youtube_page(&fd)!=0){
             fprintf(stderr,"error: gagal memastikan halaman YouTube aktif\n");
             if(!strcmp(cmd,"watch")) watch_pid_clear(getpid());
@@ -3229,6 +3368,14 @@ int main(int argc, char **argv){
         if(rc==0) apply_loop(fd, OPT_LOOP);
     } else if(!strcmp(cmd,"stop")){
         rc=cmd_simple(fd,"(function(){var g=window._yttv&&window._yttv.Gn; if(g&&g.stopVideo){g.stopVideo();return 'stopped';} return 'no';})()","stop");
+    } else if(!strcmp(cmd,"next")){
+        rc=cmd_nextprev(fd, 1);
+    } else if(!strcmp(cmd,"prev")){
+        rc=cmd_nextprev(fd, 0);
+    } else if(!strcmp(cmd,"pick")){
+        int n = (argi < argc) ? atoi(argv[argi]) : 1;
+        if(n < 1) n = 1;
+        rc = cmd_pick(fd, n);
     } else if(!strcmp(cmd,"repeat")||!strcmp(cmd,"loop")){
         rc=cmd_repeat(fd, argc, argv, argi);
     } else if(!strcmp(cmd,"seek")){
