@@ -1952,11 +1952,14 @@ static int open_watch_native(int fd, const char *id, double pos, int quick){
    Pengetikan lewat event keyboard TIDAK andal (karakter acak hilang karena
    autosuggest), jadi dipakai keyboard virtual di layar (ketuk tombol huruf). */
 static int elem_center(int fd, const char *sel, int *xp, int *yp){
-    char expr[512];
+    char expr[768];
     snprintf(expr,sizeof(expr),
-        "(function(){var e=document.querySelector('%s');if(!e)return '';"
-        "var b=e.getBoundingClientRect();if(b.width<=0||b.height<=0)return '';"
-        "return JSON.stringify({x:Math.round(b.left+b.width/2),y:Math.round(b.top+b.height/2)});})()", sel);
+        "(function(){var es=document.querySelectorAll('%s'),best=null;"
+        "for(var i=0;i<es.length;i++){var e=es[i],b=e.getBoundingClientRect();"
+        "if(b.width<40||b.height<12)continue;var a=b.width*b.height;"
+        "if(!best||a<best.a){best={a:a,x:Math.round(b.left+b.width/2),y:Math.round(b.top+b.height/2)};}}"
+        "if(!best)return '';"
+        "return JSON.stringify({x:best.x,y:best.y});})()", sel);
     char *r=eval_value(fd,expr,1500);
     if(!r) return -1;
     int ok=-1, x=0, y=0;
@@ -1976,7 +1979,10 @@ static int kb_fetch(int fd, char *buf, size_t cap){
         "if(tn.indexOf('keyboard-key')<0)continue;var b=e.getBoundingClientRect();"
         "if(b.width<=0||b.height<=0)continue;"
         "var t=(e.innerText||'').replace(/\\s+/g,' ').trim();if(!t)continue;"
-        "o+=t+' '+Math.round(b.left+b.width/2)+' '+Math.round(b.top+b.height/2)+'\\n';}"
+        "var cx=Math.round(b.left+b.width/2),cy=Math.round(b.top+b.height/2);"
+        "var h=document.elementFromPoint(cx,cy);"
+        "if(!h||!(h===e||e.contains(h)||(h.contains&&h.contains(e))))continue;"
+        "o+=t+' '+cx+' '+cy+'\\n';}"
         "return o;})()",3000);
     if(!r) return -1;
     strncpy(buf,r,cap-1); buf[cap-1]=0; free(r);
@@ -2042,14 +2048,26 @@ static int kb_tap(int fd, char *map, size_t cap, const char *label){
 }
 
 static int kb_clear(int fd, char *map, size_t cap){
+    for(int i=0;i<64;i++){
+        char *cur=searchbox_text(fd);
+        int n=cur?(int)strlen(cur):0;
+        free(cur);
+        if(n<=0) return 0;
+        if(kb_tap(fd,map,cap,"HAPUS")!=0) return -1;
+        sleep_ms(90);
+        char *now=searchbox_text(fd);
+        int m=now?(int)strlen(now):0;
+        free(now);
+        if(m>=n){
+            if(getenv("TVPLAY_DEBUG"))
+                fprintf(stderr,"[tvplay] HAPUS tidak mengurangi teks (%d->%d) -> berhenti\n", n, m);
+            return -1;
+        }
+    }
     char *cur=searchbox_text(fd);
     int n=cur?(int)strlen(cur):0;
     free(cur);
-    for(int i=0;i<n;i++){
-        if(kb_tap(fd,map,cap,"HAPUS")!=0) return -1;
-        sleep_ms(70);
-    }
-    return 0;
+    return n==0?0:-1;
 }
 
 /* ketik satu karakter via event keyboard (dipakai untuk angka: layout papan
@@ -2146,7 +2164,10 @@ static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
         if(dbg) fprintf(stderr,"[tvplay] pencarian: papan tombol tidak terbaca (timeout)\n");
         return -1;
     }
-    kb_clear(fd,map,sizeof(map));
+    if(kb_clear(fd,map,sizeof(map))!=0){
+        if(dbg) fprintf(stderr,"[tvplay] pencarian: kotak telusur tidak bisa dikosongkan\n");
+        return -1;
+    }
     int k=0;
     for(const char *p=q; *p && k<wl; p++){
         unsigned char c=(unsigned char)*p;
