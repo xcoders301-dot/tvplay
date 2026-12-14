@@ -1436,10 +1436,13 @@ static int cmd_play(int *fdp, int *portp, const char *query){
        halaman di-reload ke route watch, termasuk cold start). Perbaikan murahnya
        bukan relaunch app: panggil loadVideoById sekali lagi di posisi yang sama;
        pipeline video dibuat ulang dan gambar langsung tampil. */
-    if(good && recovered){   /* black+audio hanya terjadi setelah halaman di-reload */
+    if(good && g_last_open_reload){   /* black+audio hanya terjadi setelah halaman di-reload */
         double ppos=s.t;
         int plane=plane_visible(fd,&ppos);
-        for(int i=0;i<2 && (plane==0 || plane==-2);i++){
+        /* Sinyal fps kadang menyatakan gambar tampil padahal layar hitam, jadi
+           pipeline video selalu dipasang ulang sekali (murah, posisi tetap). */
+        for(int i=0;i<2;i++){
+            if(i>0 && plane==1) break;
             double p0=(ppos>1.0)?ppos:0.0;
             fprintf(stderr,"[tvplay] gambar belum tampil (plane=%d) -> muat ulang video di %.1f s\n", plane, p0);
             if(load_at(fd,id,p0)!=0) break;
@@ -1985,66 +1988,48 @@ static void key_char(int fd, char c){
     r=cdp_call(fd,"Input.dispatchKeyEvent",p,2500); if(r) free(r);
 }
 
-/* cek apakah kotak sudah berisi awalan sepanjang k karakter */
-static int kb_prefix_ok(int fd, const char *want, int k){
-    char tmp[512];
-    int n = k<(int)sizeof(tmp)-1 ? k : (int)sizeof(tmp)-1;
-    memcpy(tmp,want,(size_t)n); tmp[n]=0;
-    while(n>0 && tmp[n-1]==' ') tmp[--n]=0;   /* spasi di ujung dibuang (kotak di-trim) */
-    char *got=searchbox_text(fd);
-    int ok = got && !strcmp(got,tmp);
-    free(got);
-    return ok;
-}
-
-/* ketik query lewat tombol keyboard layar; 0 = kotak berisi teks yang diharapkan */
-static int kb_type(int fd, const char *q, int fast){
-    char map[6144], want[512];
-    expect_text(q,want,sizeof(want));
-    int wl=(int)strlen(want);
+/* ketik query lewat tombol keyboard layar; sambil mengetik, cek apakah tile
+   target sudah muncul di panel saran/hasil (kalau ya, langsung klik).
+   return 0 = tile sudah diklik (caller tinggal menunggu halaman watch),
+          1 = selesai mengetik tapi tile belum muncul, -1 = gagal. */
+static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
+    char map[6144];
     if(kb_fetch(fd,map,sizeof(map))!=0) return -1;
     if(!kb_has(map,"TELUSURI")) return -1;
     kb_clear(fd,map,sizeof(map));
     int k=0;
-    for(const char *p=q;*p && k<wl;p++){
+    for(const char *p=q;*p;p++){
         unsigned char c=(unsigned char)*p;
         char label[16]={0};
-        int digit=0;
         if(c==' ') snprintf(label,sizeof(label),"SPASI");
         else if(isalpha(c)) label[0]=(char)toupper(c);
-        else if(isdigit(c)) digit=1;
+        else if(isdigit(c)){ key_char(fd,(char)c); sleep_ms(delay_ms); }
         else continue;
-        if(c==' '){
-            if(kb_lookup(map,"SPASI",0,NULL,NULL)!=0) kb_fetch(fd,map,sizeof(map));
-            if(kb_tap_mode(fd,map,"SPASI",fast)!=0) return -1;
-            sleep_ms(fast?45:85);
-            k++;
-            continue;
-        }
-        int done=0;
-        for(int attempt=0;attempt<3 && !done;attempt++){
-            if(digit) key_char(fd,(char)c);
-            else{
-                if(kb_lookup(map,label,0,NULL,NULL)!=0) kb_fetch(fd,map,sizeof(map));
-                if(kb_tap_mode(fd,map,label,attempt==0?fast:0)!=0) return -1;
-            }
-            sleep_ms(attempt==0?(fast?45:85):130);
-            done = kb_prefix_ok(fd,want,k+1);
-        }
-        if(!done){
-            char *got=searchbox_text(fd);
-            fprintf(stderr,"[tvplay] pencarian: ketukan '%s' tidak masuk (kotak '%s')\n",
-                    label, got?got:"(null)");
-            free(got);
-            return -1;
+        if(label[0]){
+            if(kb_lookup(map,label,0,NULL,NULL)!=0) kb_fetch(fd,map,sizeof(map));
+            if(kb_tap_mode(fd,map,label,1)!=0) return -1;
+            sleep_ms(delay_ms);
         }
         k++;
+        if((k&1)==0){
+            int x=0,y=0;
+            if(find_target_tile(fd,id,1,0,&x,&y)==0){
+                fprintf(stderr,"[tvplay] tile target muncul saat mengetik (%d,%d)\n", x, y);
+                cdp_tap(fd,x,y);
+                return 0;
+            }
+        }
     }
-    char *got=searchbox_text(fd);
-    int ok = got && !strcmp(got,want);
-    if(!ok) fprintf(stderr,"[tvplay] pencarian: kotak '%s' != '%s'\n", got?got:"(null)", want);
-    free(got);
-    return ok?0:-1;
+    return 1;
+}
+
+static int wait_watch_target(int fd, const char *id){
+    for(int i=0;i<14;i++){
+        sleep_ms(180);
+        pstate s; memset(&s,0,sizeof(s));
+        if(read_state(fd,&s)==0 && watch_visible(&s) && !strcmp(s.vid,id)) return 0;
+    }
+    return -1;
 }
 
 /* Buka video lewat halaman pencarian YouTube TV: tanpa reload halaman, tanpa
@@ -2071,26 +2056,33 @@ static int open_watch_search(int fd, const char *id, const char *query){
         }
         if(!seen) return -1;
     }
-    if(kb_type(fd,query,1)!=0){
-        /* satu percobaan lagi dengan ketukan penuh + jeda lebih longgar */
-        char map[6144];
-        if(kb_fetch(fd,map,sizeof(map))!=0) return -1;
-        kb_clear(fd,map,sizeof(map));
-        sleep_ms(200);
-        if(kb_type(fd,query,0)!=0) return -1;
-    }
-    char map[6144];
-    if(kb_fetch(fd,map,sizeof(map))!=0) return -1;
-    if(kb_tap(fd,map,sizeof(map),"TELUSURI")!=0) return -1;
 
     int x=0,y=0;
-    if(find_target_tile(fd,id,24,250,&x,&y)!=0) return -1;
-    fprintf(stderr,"[tvplay] klik hasil pencarian (%d,%d) -> navigasi watch tanpa reload\n", x, y);
-    cdp_tap(fd,x,y);
-    for(int i=0;i<12;i++){
-        sleep_ms(200);
-        memset(&s,0,sizeof(s));
-        if(read_state(fd,&s)==0 && watch_visible(&s) && !strcmp(s.vid,id)) return 0;
+    if(kb_type_scan(fd,query,id,60)==0){
+        if(wait_watch_target(fd,id)==0){
+            fprintf(stderr,"[tvplay] watch dibuka via saran pencarian (tanpa reload)\n");
+            return 0;
+        }
+        return -1;
+    }
+    char map[6144];
+    if(kb_fetch(fd,map,sizeof(map))==0 && kb_tap_mode(fd,map,"TELUSURI",1)==0){
+        if(find_target_tile(fd,id,20,200,&x,&y)==0){
+            fprintf(stderr,"[tvplay] klik hasil pencarian (%d,%d) -> navigasi watch tanpa reload\n", x, y);
+            cdp_tap(fd,x,y);
+            if(wait_watch_target(fd,id)==0) return 0;
+        }
+    }
+    /* percobaan kedua: ketik lebih lambat */
+    if(kb_type_scan(fd,query,id,150)==0){
+        if(wait_watch_target(fd,id)==0) return 0;
+        return -1;
+    }
+    if(kb_fetch(fd,map,sizeof(map))==0 && kb_tap_mode(fd,map,"TELUSURI",0)==0){
+        if(find_target_tile(fd,id,20,200,&x,&y)==0){
+            cdp_tap(fd,x,y);
+            if(wait_watch_target(fd,id)==0) return 0;
+        }
     }
     return -1;
 }
