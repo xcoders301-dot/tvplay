@@ -462,12 +462,12 @@ static char *cdp_call(int fd, const char *method, const char *params_json, int t
     char msg[65536];
     g_id++;
     snprintf(msg,sizeof(msg),"{\"id\":%d,\"method\":\"%s\",\"params\":%s}", g_id, method, params_json?params_json:"{}");
-    if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[debug] send id=%d method=%s\n", g_id, method);
-    if(ws_send_text(fd,msg)<0){ if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[debug] send fail\n"); return NULL; }
+    if(getenv("TVPLAY_TRACE")) fprintf(stderr,"[debug] send id=%d method=%s\n", g_id, method);
+    if(ws_send_text(fd,msg)<0){ if(getenv("TVPLAY_TRACE")) fprintf(stderr,"[debug] send fail\n"); return NULL; }
     /* read until matching id (skip console/event noise) */
     for(int i=0;i<400;i++){
         char *r=ws_recv_text(fd,timeout_ms);
-        if(!r){ if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[debug] recv null at i=%d\n",i); return NULL; }
+        if(!r){ if(getenv("TVPLAY_TRACE")) fprintf(stderr,"[debug] recv null at i=%d\n",i); return NULL; }
         char needle[64]; snprintf(needle,sizeof(needle),"\"id\":%d",g_id);
         if(strstr(r,needle)) {
             if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[debug] match %s\n", needle);
@@ -572,7 +572,7 @@ static char *json_unescape_value_string(const char *json){
 
 static char *eval_value(int fd, const char *expr, int timeout_ms){
     char *r = cdp_eval(fd, expr, timeout_ms);
-    if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[debug] raw=%s\n", r?r:"(null)");
+    if(getenv("TVPLAY_TRACE")) fprintf(stderr,"[debug] raw=%s\n", r?r:"(null)");
     if(!r) return NULL;
     /* check exception */
     if(strstr(r,"\"exceptionDetails\"")){
@@ -580,7 +580,7 @@ static char *eval_value(int fd, const char *expr, int timeout_ms){
         char *out=strdup(r); free(r); return out;
     }
     char *v=json_unescape_value_string(r);
-    if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[debug] val=%s\n", v?v:"(null)");
+    if(getenv("TVPLAY_TRACE")) fprintf(stderr,"[debug] val=%s\n", v?v:"(null)");
     free(r);
     return v; /* may be NULL */
 }
