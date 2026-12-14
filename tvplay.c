@@ -2271,10 +2271,15 @@ static int open_watch(int fd, const char *id, double pos, int quick){
         fprintf(stderr,"[tvplay] halaman watch dibuka via kartu video target (tanpa reload, tanpa splash)\n");
         return 0;
     }
-    /* jalur kedua: halaman pencarian (tetap tanpa reload -> tanpa splash/black) */
-    if(g_query_text && open_watch_search(fd,id,g_query_text)==0){
-        fprintf(stderr,"[tvplay] halaman watch dibuka via hasil pencarian (tanpa reload, tanpa splash)\n");
-        return 0;
+    /* jalur kedua: halaman pencarian (tetap tanpa reload -> tanpa splash/black).
+       Kadang kotak telusur belum siap tepat setelah kembali dari watch; beri
+       jeda lalu coba lagi sebelum menyerah ke reload. */
+    for(int t=0; t<3; t++){
+        if(g_query_text && open_watch_search(fd,id,g_query_text)==0){
+            fprintf(stderr,"[tvplay] halaman watch dibuka via hasil pencarian (tanpa reload, tanpa splash)\n");
+            return 0;
+        }
+        if(t<2) sleep_ms(t==0?600:1200);
     }
     g_last_open_reload=1;
     fprintf(stderr,"[tvplay] buka halaman watch via reload (tanpa restart app)\n");
