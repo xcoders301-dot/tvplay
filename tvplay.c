@@ -1141,7 +1141,7 @@ static int cmd_play(int fd, const char *query){
     int loop_now = (loop_rc==0) ? (OPT_LOOP>=0?OPT_LOOP:saved_loop()) : s.loop;
     write_small_file(LAST_VID_PATH,id);
 
-    int ok = (good && !strcmp(s.vid,id) && s.dur>60.0 && delta>0.2 && s.paused==0);
+    int ok = (good && !strcmp(s.vid,id) && s.dur>60.0 && delta>0.15 && s.paused==0);
     printf("OK=%s vid=%s t=%.1f dur=%.1f paused=%s delta=%.1f loop=%s title=%s\n",
         ok?"true":"false", s.vid, s.t, s.dur, (s.paused==1?"true":(s.paused==0?"false":"unknown")), delta,
         (loop_now==1?"true":(loop_now==0?"false":"unknown")), s.title);
