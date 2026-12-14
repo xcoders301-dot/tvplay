@@ -1323,12 +1323,12 @@ static void send_back_key(int fd){
 static int leave_watch(int fd){
     for(int i=0;i<2;i++){
         pstate s; memset(&s,0,sizeof(s));
-        if(read_state(fd,&s)==0 && !on_watch(&s)) return 0;
+        if(read_state(fd,&s)==0 && !on_watch(&s)){ sleep_ms(250); return 0; }
         send_back_key(fd);
         for(int j=0;j<12;j++){
             sleep_ms(100);
             memset(&s,0,sizeof(s));
-            if(read_state(fd,&s)==0 && !on_watch(&s)) return 0;
+            if(read_state(fd,&s)==0 && !on_watch(&s)){ sleep_ms(250); return 0; }
         }
     }
     return -1;
@@ -2062,15 +2062,43 @@ static void key_char(int fd, char c){
    target sudah muncul di panel saran/hasil (kalau ya, langsung klik).
    return 0 = tile sudah diklik (caller tinggal menunggu halaman watch),
           1 = selesai mengetik tapi tile belum muncul, -1 = gagal. */
-/* cek apakah kotak berisi awalan sepanjang k karakter (spasi di ujung diabaikan
-   karena kotak teks YouTube TV memangkas spasi) */
+/* Pastikan kotak telusur terbuka & papan tombol layar tampil. Dipanggil ulang
+   kalau kotak sempat hilang saat halaman re-render. */
+static int ensure_search_open(int fd){
+    pstate s; memset(&s,0,sizeof(s));
+    if(read_state(fd,&s)!=0) return -1;
+    if(watch_visible(&s)) return -1;
+    char map[6144];
+    if(kb_fetch(fd,map,sizeof(map))==0 && kb_has(map,"TELUSURI")){
+        char *t=searchbox_text(fd);
+        if(t){ free(t); return 0; }
+    }
+    for(int attempt=0; attempt<3; attempt++){
+        int bx=0,by=0;
+        if(elem_center(fd,"ytlr-search-text-box",&bx,&by)!=0) return -1;
+        cdp_tap(fd,bx,by);
+        for(int i=0;i<16;i++){
+            sleep_ms(120);
+            if(kb_fetch(fd,map,sizeof(map))!=0 || !kb_has(map,"TELUSURI")) continue;
+            char *t=searchbox_text(fd);
+            if(t){ free(t); return 0; }
+        }
+    }
+    return -1;
+}
+
+/* cek kotak: toleran terhadap autocomplete (kotak bisa berisi awalan kita +
+   suffix saran) dan terhadap kotak yang sesaat kehilangan 1-2 aksara. */
 static int kb_prefix_ok(int fd, const char *want, int k){
     char tmp[512];
     int n = k<(int)sizeof(tmp)-1 ? k : (int)sizeof(tmp)-1;
     memcpy(tmp,want,(size_t)n); tmp[n]=0;
     while(n>0 && tmp[n-1]==' ') tmp[--n]=0;
     char *got=searchbox_text(fd);
-    int ok = got && !strcmp(got,tmp);
+    if(!got) return 0;
+    int gl=(int)strlen(got), wl=(int)strlen(tmp), ok=0;
+    if(gl<=wl) ok = (strncmp(got,tmp,(size_t)gl)==0 && gl>=wl-2);
+    else       ok = (strncmp(got,tmp,(size_t)wl)==0 && gl<=wl+32);
     free(got);
     return ok;
 }
@@ -2094,14 +2122,26 @@ static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
         else if(isdigit(c)) digit=1;
         else continue;
         int done=0;
-        for(int attempt=0; attempt<3 && !done; attempt++){
+        for(int attempt=0; attempt<4 && !done; attempt++){
             if(digit) key_char(fd,(char)c);
             else{
                 if(kb_lookup(map,label,0,NULL,NULL)!=0) kb_fetch(fd,map,sizeof(map));
-                if(kb_tap_mode(fd,map,label,1)!=0) return -1;
+                if(kb_tap_mode(fd,map,label,attempt==0?1:0)!=0){
+                    if(ensure_search_open(fd)!=0) return -1;
+                    kb_fetch(fd,map,sizeof(map));
+                    continue;
+                }
             }
-            sleep_ms(attempt==0?delay_ms:130);
+            sleep_ms(attempt==0?delay_ms:160);
             done = kb_prefix_ok(fd,want,k+1);
+            if(!done){
+                /* kotak hilang sesaat (re-render/animasi)? buka lagi */
+                char *gt=searchbox_text(fd);
+                if(!gt){
+                    if(ensure_search_open(fd)!=0) return -1;
+                    kb_fetch(fd,map,sizeof(map));
+                } else free(gt);
+            }
         }
         if(!done){
             char *got=searchbox_text(fd);
@@ -2149,18 +2189,7 @@ static int open_watch_search(int fd, const char *id, const char *query){
     if(read_state(fd,&s)!=0) return -1;
     if(watch_visible(&s)) return -1;
 
-    if(!strstr(s.hash,"#/search")){
-        int bx=0,by=0;
-        if(elem_center(fd,"ytlr-search-text-box",&bx,&by)!=0) return -1;
-        cdp_tap(fd,bx,by);
-        int seen=0;
-        char map[6144];
-        for(int i=0;i<20;i++){
-            sleep_ms(120);
-            if(kb_fetch(fd,map,sizeof(map))==0 && kb_has(map,"TELUSURI")){ seen=1; break; }
-        }
-        if(!seen) return -1;
-    }
+    if(ensure_search_open(fd)!=0) return -1;
 
     int x=0,y=0;
     if(kb_type_scan(fd,query,id,45)==0){
@@ -2178,7 +2207,8 @@ static int open_watch_search(int fd, const char *id, const char *query){
             if(wait_watch_target(fd,id)==0) return 0;
         }
     }
-    /* percobaan kedua: ketik lebih lambat */
+    /* percobaan kedua: buka lagi kotak telusur lalu ketik lebih lambat */
+    if(ensure_search_open(fd)!=0) return -1;
     if(kb_type_scan(fd,query,id,150)==0){
         if(wait_watch_target(fd,id)==0) return 0;
         return -1;
@@ -2196,7 +2226,7 @@ static int open_watch_search(int fd, const char *id, const char *query){
    hanya memasang player tanpa UI (layar hitam/blank), sedangkan beranda normal
    lalu kartu/pencarian membuka watch utuh. */
 static int open_watch(int fd, const char *id, double pos, int quick){
-    (void)id;
+    (void)id; (void)quick;
     static const char expr[] =
         "(function(){try{history.replaceState(null,'','#/');location.reload();return 'reload';}"
         "catch(e){return String(e);}})()";
