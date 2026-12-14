@@ -1128,11 +1128,31 @@ static int cmd_play(int fd, const char *query){
         if(delta>0.2 && s.paused==0 && !strcmp(s.vid,id) && s.dur>60.0){
             good=1;
         } else if(s.paused==0 && s.rs>=2 && !strcmp(s.vid,id) && s.dur>60.0){
-            /* masih buffering/merangkak: satu kesempatan lagi */
             double tbase=s.t;
             sleep_ms(700); read_state(fd,&s);
             delta += (s.t-tbase);
             if(delta>0.2 && s.paused==0) good=1;
+        }
+        /* masih macet (cued / rs=0 / dur=0): recovery reload sekali */
+        if(!good && (s.paused==1 || s.rs<=1 || s.dur<60.0) && strcmp(s.vis,"visible")==0){
+            if(recover_reload(fd,id)==0){
+                double prev2=-1; good=0; delta=0;
+                const int w2[6]={300,400,500,650,800,1000};
+                for(int i=0;i<6;i++){
+                    sleep_ms(w2[i]);
+                    if(read_state(fd,&s)<0) continue;
+                    if(getenv("TVPLAY_DEBUG"))
+                        fprintf(stderr,"[tvplay] retry tick %d t=%.1f dur=%.1f rs=%d paused=%s\n", i, s.t, s.dur, s.rs, (s.paused==1?"true":(s.paused==0?"false":"unknown")));
+                    if(!strcmp(s.vid,id) && s.dur>60.0 && s.paused==0 && (s.t>0.2 || s.rs>=2)){
+                        if(prev2>=0 && s.t-prev2>0.15){ delta=s.t-prev2; good=1; break; }
+                        prev2=s.t; good=1;
+                    }
+                }
+                if(!(good && delta>0.15)){
+                    good=0; t1=s.t; sleep_ms(500); read_state(fd,&s); delta=s.t-t1;
+                    if(delta>0.15 && s.paused==0 && !strcmp(s.vid,id)) good=1;
+                }
+            }
         }
     }
 
@@ -1155,6 +1175,38 @@ static int cmd_play(int fd, const char *query){
     }
     free(id);
     return ret;
+}
+
+/* recovery: player nyangkut CUED / readyState 0 (media pipeline mati setelah suspend)
+   -> hard reload halaman, tunggu player API, lalu load video lagi */
+static int recover_reload(int fd, const char *id){
+    fprintf(stderr,"[tvplay] player nyangkut (cued/rs=0) -> hard reload halaman\n");
+    char *r=eval_value(fd,"(function(){try{location.reload();return 'reload';}catch(e){return String(e);}})()",3000);
+    if(r) free(r);
+
+    int ok=0;
+    for(int i=0;i<60;i++){
+        sleep_ms(250);
+        if(picker_visible_cdp(fd)){ try_select_profile(fd); sleep_ms(600); }
+        char *v=eval_value(fd,"(function(){var g=window._yttv&&window._yttv.Gn;return (g&&typeof g.loadVideoById==='function')?'1':'0';})()",2000);
+        if(v && strcmp(v,"1")==0){ ok=1; free(v); break; }
+        if(v) free(v);
+    }
+    if(!ok){ fprintf(stderr,"[tvplay] player API tidak kembali setelah reload\n"); return -1; }
+    fprintf(stderr,"[tvplay] halaman siap lagi (%d ms)\n", 0);
+    if(picker_visible_cdp(fd)){ try_select_profile(fd); sleep_ms(600); }
+    if(!id || !*id) return 0;
+
+    char expr[768];
+    snprintf(expr,sizeof(expr),
+        "(function(){try{var g=window._yttv&&window._yttv.Gn;if(!g||!g.loadVideoById) return JSON.stringify({ok:false,err:'no player'});"
+        "g.loadVideoById({videoId:'%s'}); if(g.playVideo) g.playVideo(); return JSON.stringify({ok:true});"
+        "}catch(e){return JSON.stringify({ok:false,err:String(e).slice(0,120)});}})()", id);
+    char *lr=eval_value(fd,expr,4000);
+    if(!lr) return -1;
+    int lrc=(strstr(lr,"\"ok\":false")==NULL);
+    free(lr);
+    return lrc?0:-1;
 }
 
 /* ensure: bangunkan webview kalau minimize, pastikan halaman YouTube + video tetap main + loop */
