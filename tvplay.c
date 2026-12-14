@@ -3122,6 +3122,16 @@ static int cmd_seek(int fd, int argc, char **argv, int argi, int mode){
     return rc;
 }
 
+/* Perintah yang memerlukan koneksi CDP. status/port/vol/mute sengaja tidak
+   termasuk: jalur diagnosa/read-only tidak boleh menyalakan TizenBrew. */
+static int cmd_needs_cdp(const char *cmd){
+    return !strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"resume")||
+           !strcmp(cmd,"front")||!strcmp(cmd,"watch")||!strcmp(cmd,"repeat")||
+           !strcmp(cmd,"loop")||!strcmp(cmd,"seek")||!strcmp(cmd,"pause")||
+           !strcmp(cmd,"stop")||!strcmp(cmd,"back")||!strcmp(cmd,"rewind")||
+           !strcmp(cmd,"fwd")||!strcmp(cmd,"forward")||!strcmp(cmd,"ff");
+}
+
 int main(int argc, char **argv){
     signal(SIGPIPE, SIG_IGN);
     const char *envh=getenv("TV_HOST"); if(envh&&*envh) TV_HOST=envh;
@@ -3190,10 +3200,31 @@ int main(int argc, char **argv){
         argc=w;
     }
 
+    /* Port CDP mati? Jalankan ensure dulu lalu lanjut perintah yang diminta.
+       ensure sudah melakukan launch + modul + restore + loop, jadi pemanggil
+       berikutnya tinggal memakai fd-nya. Hindari rekursi untuk cmd=ensure. */
+    int fd=-1, port=0;
+    if(cmd_needs_cdp(cmd) && strcmp(cmd,"ensure")){
+        int cached=get_port();
+        if(cached<=0 || !port_alive(cached)){
+            fprintf(stderr,"[tvplay] port CDP mati -> ensure dulu, lalu lanjut %s\n", cmd);
+            int erc=cmd_ensure(&fd);
+            if(fd<0){
+                fprintf(stderr,"error: ensure gagal, perintah dibatalkan (rc=%d)\n", erc);
+                if(!strcmp(cmd,"watch")) watch_pid_clear(getpid());
+                return 1;
+            }
+            port=get_port();
+            if(port<=0) port=cached;
+            g_port=port;
+            if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] ensure preflight rc=%d, lanjut %s (port=%d)\n", erc, cmd, port);
+        }
+    }
+
     int auto_launch = (!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"resume")||!strcmp(cmd,"front")||!strcmp(cmd,"watch"));
-    int fd=connect_cdp(auto_launch);
+    if(fd<0) fd=connect_cdp(auto_launch);
     if(fd<0){ if(!strcmp(cmd,"watch")) watch_pid_clear(getpid()); return 1; }
-    int port = get_port();
+    if(port<=0) port=get_port();
     TMARK("main:get_port");
 
     /* minimize = webview hidden: bangunkan dulu untuk perintah yang butuh playback */
