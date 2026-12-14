@@ -31,6 +31,10 @@ static int OPT_LOOP = -1;   /* -1=ikuti state file, 1=on, 0=off */
 static void die(const char *msg){ fprintf(stderr,"error: %s\n",msg); exit(1); }
 static void die2(const char *a,const char *b){ fprintf(stderr,"error: %s: %s\n",a,b); exit(1); }
 
+static double now_ms(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return (double)ts.tv_sec*1000.0 + (double)ts.tv_nsec/1e6; }
+static double t_mark=0;
+#define TMARK(msg) do{ if(getenv("TVPLAY_DEBUG")){ double _n=now_ms(); fprintf(stderr,"[tvplay] %-18s %7.1f ms\n", msg, t_mark>0?_n-t_mark:0.0); t_mark=_n; } }while(0)
+
 static int connect_tcp(const char *host, int port, int timeout_ms){
     struct sockaddr_in sa; memset(&sa,0,sizeof(sa));
     sa.sin_family = AF_INET; sa.sin_port = htons(port);
@@ -640,6 +644,7 @@ static int read_state(int fd, pstate *s){
         "return JSON.stringify(o);"
         "}catch(e){return JSON.stringify({err:String(e).slice(0,120)});}})()";
     char *v = eval_value(fd, expr, 4000);
+    TMARK("read_state");
     if(!v) return -1;
     char tmp[512];
     if(json_get_string(v,"vid",tmp,sizeof(tmp))){ strncpy(s->vid,tmp,sizeof(s->vid)-1); }
@@ -808,7 +813,9 @@ static int reconnect_cdp(int *fdp, int *portp){
 }
 
 static int connect_cdp(int auto_launch){
+    TMARK("start");
     int port=get_port();
+    TMARK("get_port");
     if(port<=0){
         if(!auto_launch){
             fprintf(stderr,"error: port CDP tidak ditemukan (TizenBrew/YouTube belum jalan?)\n");
@@ -826,6 +833,7 @@ static int connect_cdp(int auto_launch){
         fprintf(stderr,"[tvplay] CDP port %d siap\n", port);
     }
     char *ws=find_ws_url(port);
+    TMARK("find_ws_url");
     if(!ws){
         port=scan_for_port();
         if(port>0){ write_cache_port(port); g_port=port; ws=find_ws_url(port); }
@@ -842,6 +850,7 @@ static int connect_cdp(int auto_launch){
     int fd=ws_connect_url(ws);
     if(fd<0){ fprintf(stderr,"error: gagal konek CDP ws %s\n",ws); free(ws); return -1; }
     free(ws);
+    TMARK("ws_connect");
     return fd;
 }
 
@@ -1307,6 +1316,7 @@ int main(int argc, char **argv){
     int fd=connect_cdp(auto_launch);
     if(fd<0) return 1;
     int port = get_port();
+    TMARK("main:get_port");
 
     /* minimize = webview hidden: bangunkan dulu untuk perintah yang butuh playback */
     if(!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"resume")){
