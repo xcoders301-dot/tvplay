@@ -2062,6 +2062,19 @@ static void key_char(int fd, char c){
    target sudah muncul di panel saran/hasil (kalau ya, langsung klik).
    return 0 = tile sudah diklik (caller tinggal menunggu halaman watch),
           1 = selesai mengetik tapi tile belum muncul, -1 = gagal. */
+/* cek apakah kotak berisi awalan sepanjang k karakter (spasi di ujung diabaikan
+   karena kotak teks YouTube TV memangkas spasi) */
+static int kb_prefix_ok(int fd, const char *want, int k){
+    char tmp[512];
+    int n = k<(int)sizeof(tmp)-1 ? k : (int)sizeof(tmp)-1;
+    memcpy(tmp,want,(size_t)n); tmp[n]=0;
+    while(n>0 && tmp[n-1]==' ') tmp[--n]=0;
+    char *got=searchbox_text(fd);
+    int ok = got && !strcmp(got,tmp);
+    free(got);
+    return ok;
+}
+
 static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
     char map[6144], want[512];
     expect_text(q,want,sizeof(want));
