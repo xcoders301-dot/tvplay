@@ -2622,38 +2622,39 @@ static void send_arrow_key(int fd, const char *key, const char *code, int vk){
 
 static int pick_read_layout(int fd, int want, int *n, int *idx, int *tr, int *tc, int *fi, int *fr, int *fc, int *vis, int *tx, int *ty){
     *n=*idx=*tr=*tc=*fi=*fr=*fc=0; *vis=0; *tx=*ty=0;
-    char expr[4200];
+    char expr[3000];
     snprintf(expr,sizeof(expr),
-        "(function(){var want=%d;var ls=document.querySelectorAll('yt-lockup-view-model');"
-        "var all=[];var ae=document.activeElement;"
-        "function isShortEl(e){"
-        " var t=(e.innerText||'').replace(/\\s+/g,' ').trim();"
-        " if(/#shorts?\\b/i.test(t)) return true;"
-        " var hrefEl=e.querySelector('a[href]'); var href=hrefEl?(hrefEl.getAttribute('href')||''):'';"
-        " if(/\\/shorts\\//.test(href)) return true;"
+        "(function(){var want=%d;"
+        "var sel='yt-lockup-view-model,ytlr-shorts-lockup-view-model,shorts-lockup-view-model,ytm-shorts-lockup-view-model';"
+        "var ls=document.querySelectorAll(sel);"
+        "var items=[];var ae=document.activeElement;"
+        "function isShortEl(e){ var tn=(e.tagName||'').toLowerCase(); if(tn.indexOf('short')>=0 && tn.indexOf('shortcut')<0) return true;"
+        " var t=(e.innerText||''); if(/#shorts?\\b/i.test(t)) return true;"
+        " var hrefEl=e.querySelector('a[href]'); var href=hrefEl?(hrefEl.getAttribute('href')||''):''; if(href.indexOf('/shorts/')>=0) return true;"
         " var ov=e.querySelectorAll('yt-thumbnail-overlay-badge-view-model,badge-shape,.badge-shape-wiz__text');"
         " for(var j=0;j<ov.length;j++){ var bt=(ov[j].innerText||'').trim().toLowerCase(); if(bt==='shorts'||bt==='short') return true; }"
-        " var tn=e.tagName.toLowerCase(); if(tn.indexOf('short')>=0 && tn.indexOf('shortcut')<0) return true;"
-        " var p=e.parentElement; for(var k=0;k<6&&p;k++){ var pn=p.tagName.toLowerCase(); if(pn.indexOf('short')>=0 && pn.indexOf('shortcut')<0) return true; p=p.parentElement; }"
+        " var badges=e.querySelectorAll('yt-thumbnail-overlay-badge-view-model,badge-shape,span');"
+        " for(var j=0;j<badges.length && j<140;j++){ var bt=(badges[j].innerText||'').trim(); var m=bt.match(/^(\\d{1,2})\\.(\\d{2})$/); if(m){ var sec=parseInt(m[1],10)*60+parseInt(m[2],10); if(sec>0&&sec<=60) return true; } }"
         " return false; }"
-        "for(var i=0;i<ls.length;i++){var e=ls[i],b=e.getBoundingClientRect(); if(b.width<200||b.height<120)continue;"
+        "for(var i=0;i<ls.length;i++){var e=ls[i],b=e.getBoundingClientRect(); if(b.width<120||b.height<120)continue;"
+        "if(isShortEl(e)) continue;"
         "var cx=Math.round(b.left+b.width/2),cy=Math.round(b.top+b.height*0.33);"
         "var foc=(ae&&(e===ae||e.contains(ae)))?1:0;"
-        "all.push({i:i,x:cx,y:cy,top:Math.round(b.top),left:Math.round(b.left),f:foc,short:isShortEl(e)});}"
-        "all.sort(function(a,b){var ra=Math.round(a.top/80),rb=Math.round(b.top/80); if(ra!==rb) return ra-rb; return a.left-b.left;});"
-        "var items=all.filter(function(it){return !it.short;});"
-        "var skipped=all.length-items.length;"
-        "if(!items.length){ items=all; skipped=0; }"
+        "items.push({i:i,x:cx,y:cy,top:Math.round(b.top),left:Math.round(b.left),f:foc});}"
+        "items.sort(function(a,b){var ra=Math.round(a.top/80),rb=Math.round(b.top/80); if(ra!==rb) return ra-rb; return a.left-b.left;});"
+        "if(!items.length) return JSON.stringify({n:0});"
         "function rc(list,it){var rowTop=Math.round(it.top/80);var col=0,row=0;var rows=[];var seen={};"
         " for(var k=0;k<list.length;k++){var rt=Math.round(list[k].top/80); if(!seen[rt]){seen[rt]=1;rows.push(rt);} }"
         " rows.sort(function(a,b){return a-b;}); for(var k=0;k<rows.length;k++){if(rows[k]===rowTop){row=k;break;}}"
         " for(var k=0;k<list.length;k++){if(Math.round(list[k].top/80)===rowTop){ if(list[k].i===it.i) break; col++; }} return {row:row,col:col}; }"
-        "var fidx=-1; for(var k=0;k<items.length;k++){ if(items[k].f){fidx=k;break;} }"
-        "if(fidx<0){ for(var k=0;k<items.length;k++){ var cls=(ls[items[k].i].className||'').toString(); if(cls.indexOf('zylon-focus')>=0){fidx=k;break;} } }"
-        "var idx=Math.min(want,items.length)-1; var it=items[idx]; var t=rc(all,it);"
-        "var fr=0,fc=0; if(fidx>=0){ var p=rc(all,items[fidx]); fr=p.row; fc=p.col; }"
+        "var fidx=-1; for(var k=0;k<items.length;k++){ if(items[k].f){fidx=k+1;break;} }"
+        "if(fidx<0){ for(var k=0;k<items.length;k++){ var cls=(ls[items[k].i].className||'').toString(); if(cls.indexOf('zylon-focus')>=0){fidx=k+1;break;} } }"
+        "if(fidx<0) fidx=0;"
+        "var idx=Math.min(want,items.length)-1; var it=items[idx]; var t=rc(items,it);"
+        "var fr=0,fc=0; if(fidx>0){ var p=rc(items,items[fidx-1]); fr=p.row; fc=p.col; }"
+        "else { for(var k=0;k<items.length;k++){ if(items[k].f){ var p=rc(items,items[k]); fr=p.row; fc=p.col; break; } } }"
         "var vis=(it.y>=170&&it.y<=1030&&it.x>=60&&it.x<=1860)?1:0;"
-        "return JSON.stringify({n:items.length,idx:idx+1,tr:t.row,tc:t.col,fi:fidx+1,fr:fr,fc:fc,vis:vis,tx:it.x,ty:it.y,all:all.length,sk:skipped});})()", want);
+        "return JSON.stringify({n:items.length,idx:idx+1,tr:t.row,tc:t.col,fi:fidx,fr:fr,fc:fc,vis:vis,tx:it.x,ty:it.y});})()", want);
     char *r=eval_value(fd,expr,3000);
     if(!r) return -1;
     const char *p;
@@ -2669,28 +2670,6 @@ static int pick_read_layout(int fd, int want, int *n, int *idx, int *tr, int *tc
     p=strstr(r,"\"ty\":"); if(p) *ty=atoi(p+5);
     free(r);
     return 0;
-}
-
-static void pick_reset_scroll(int fd){
-    /* Reset scroll shelf hasil yang mungkin digeser manual, supaya urutan/koordinat stabil. */
-    static const char *expr =
-        "(function(){var n=0;"
-        "var ls=document.querySelectorAll('yt-lockup-view-model');"
-        "var seen=[];"
-        "function mark(el){for(var i=0;i<seen.length;i++){if(seen[i]===el) return true;} seen.push(el); return false;}"
-        "for(var i=0;i<ls.length;i++){var p=ls[i].parentElement; for(var k=0;k<16&&p;k++){"
-        " if(!mark(p) && (p.scrollLeft>0||p.scrollTop>0) && (p.scrollWidth>p.clientWidth+20||p.scrollHeight>p.clientHeight+20)){"
-        "  p.scrollLeft=0; p.scrollTop=0; n++; }"
-        " p=p.parentElement; }}"
-        "var scs=document.querySelectorAll('yt-virtual-list, .NUDen');"
-        "for(var i=0;i<scs.length;i++){var sc=scs[i]; if(sc.scrollLeft>0||sc.scrollTop>0){sc.scrollLeft=0;sc.scrollTop=0;}}"
-        "try{window.scrollTo(0,0);}catch(e){}"
-        "return String(n);})()";
-    char *r=eval_value(fd, expr, 2500);
-    if(r){
-        if(atoi(r)>0) fprintf(stderr,"[tvplay] reset scroll hasil (%s container)\n", r);
-        free(r);
-    }
 }
 
 static int pick_result_any(int fd, int tries, int delay_ms, char *outid, size_t cap, int pick_index){
