@@ -1759,7 +1759,8 @@ static int open_watch_native(int fd, const char *id, double pos){
     int x=0,y=0;
     for(int i=0;i<16;i++){
         sleep_ms(300);
-        char *c=eval_value(fd,
+        char cexpr[768];
+        snprintf(cexpr,sizeof(cexpr),
             "(function(){try{var g=window._yttv&&window._yttv.Gn;"
             "var vd=g&&g.getVideoData?g.getVideoData().video_id:'';"
             "if(vd&&vd!=='%s')return '';}catch(e){}"
@@ -1767,7 +1768,8 @@ static int open_watch_native(int fd, const char *id, double pos){
             "for(var i=0;i<sels.length;i++){var e=document.querySelector(sels[i]);if(!e)continue;"
             "var r=e.getBoundingClientRect();if(r.width<200||r.height<150)continue;"
             "return JSON.stringify({x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)});}"
-            "return '';})()", id, 1500);
+            "return '';})()", id);
+        char *c=eval_value(fd,cexpr,1500);
         if(c){
             const char *px=strstr(c,"\"x\":"); const char *py=strstr(c,"\"y\":");
             if(px) x=atoi(px+4);
