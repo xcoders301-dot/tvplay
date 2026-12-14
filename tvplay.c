@@ -660,11 +660,11 @@ static char *json_unescape_value_string(const char *json){
                         continue;
                     }
                     ch='u';
-                    p++;
                     break;
                 }
-                default: ch=*p; p++; break;
+                default: ch=*p; break;
             }
+            p++; /* maju melewati karakter escape setelah diproses */
         } else { ch=*p++; goto store_plain; }
         if(n+2>=cap){ cap*=2; char *nb=realloc(o,cap); if(!nb){free(o);return NULL;} o=nb; }
         o[n++]=ch;
