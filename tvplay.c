@@ -2985,14 +2985,10 @@ static int cmd_nextprev(int fd, int is_next){
     char expr[640];
     int clicked=0;
 
-    /* deteksi tombol: ada & siap diklik (terlihat, bukan aria-hidden) */
+    /* deteksi tombol: ada/belum (berdasarkan elemen dengan rect) */
     snprintf(expr,sizeof(expr),
         "(function(){var lab='%s';"
-        "var btn=Array.from(document.querySelectorAll('[aria-label=\"'+lab+'\"]')).find(function(b){"
-        "  var r=b.getBoundingClientRect(); if(!(r.width>0&&r.height>0)) return false;"
-        "  if(b.getAttribute('aria-hidden')==='true') return false;"
-        "  return true;"
-        "});"
+        "var btn=Array.from(document.querySelectorAll('[aria-label=\"'+lab+'\"]')).find(function(b){var r=b.getBoundingClientRect();return r.width>0&&r.height>0;});"
         "if(!btn) return JSON.stringify({ok:false,err:'no_button'});"
         "var r=btn.getBoundingClientRect();"
         "return JSON.stringify({ok:true,x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)});"
@@ -3003,7 +2999,7 @@ static int cmd_nextprev(int fd, int is_next){
     if(r) free(r);
 
     if(!found){
-        /* tombol belum terlihat: scroll kebawah 1x untuk memunculkan kontrol, lalu deteksi ulang */
+        /* tombol belum ada: scroll kebawah 1x untuk memunculkan, lalu deteksi ulang */
         fprintf(stderr,"[tvplay] tombol %s belum terlihat, scroll kebawah 1x\n", label);
         char *kd=cdp_call(fd,"Input.dispatchKeyEvent",
             "{\"type\":\"keyDown\",\"key\":\"ArrowDown\",\"code\":\"ArrowDown\",\"windowsVirtualKeyCode\":40,\"nativeVirtualKeyCode\":40}",3000);
@@ -3015,6 +3011,17 @@ static int cmd_nextprev(int fd, int is_next){
         char *r2=eval_value(fd,expr,4000);
         found = (r2 && strstr(r2,"\"ok\":true")) ? 1 : 0;
         if(r2) free(r2);
+    }
+
+    /* selalu scroll kebawah 1x untuk memunculkan kontrol, lalu tekan tombol */
+    if(found){
+        char *kd=cdp_call(fd,"Input.dispatchKeyEvent",
+            "{\"type\":\"keyDown\",\"key\":\"ArrowDown\",\"code\":\"ArrowDown\",\"windowsVirtualKeyCode\":40,\"nativeVirtualKeyCode\":40}",3000);
+        if(kd) free(kd);
+        char *ku=cdp_call(fd,"Input.dispatchKeyEvent",
+            "{\"type\":\"keyUp\",\"key\":\"ArrowDown\",\"code\":\"ArrowDown\",\"windowsVirtualKeyCode\":40,\"nativeVirtualKeyCode\":40}",3000);
+        if(ku) free(ku);
+        sleep_ms(500);
     }
 
     if(found){
