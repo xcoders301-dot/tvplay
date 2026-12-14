@@ -1464,7 +1464,7 @@ static void usage(void){
     fprintf(stderr,
         "tvplay - kendali YouTube TV (CDP, tanpa UI)\n\n"
         "Pemakaian:\n"
-        "  tvplay play [-r] [-n N] <judul|id|url>  Cari & putar video (-r loop, -n hasil ke-N)\n"
+        "  tvplay play [-r] <judul|id|url>  Cari & putar video (-r/--repeat = loop on)\n"
         "  tvplay ensure                Bangunkan webview (minimize), pulihkan video terakhir, resume, loop\n"
         "  tvplay front                 Paksa tampil ke depan (kill+launch, restore posisi) jika layar di beranda\n"
         "  tvplay watch [detik]         Pengawal: pulihkan otomatis kalau halaman reset/beranda, audio-only, loop hilang (default 5s)\n"
@@ -1472,7 +1472,6 @@ static void usage(void){
         "  tvplay status                Status player (vid/t/dur/paused/loop/vis/rs/title), 1 roundtrip\n"
         "  tvplay next                  Video berikutnya (repeat off sementara, lalu on lagi)\n"
         "  tvplay prev                  Video sebelumnya (repeat off sementara, lalu on lagi)\n"
-        "  tvplay pick <N>              Pilih hasil pencarian ke-N (kembali ke hasil, tanpa ketik ulang)\n"
         "  tvplay pause                 Pause\n"
         "  tvplay resume                Resume + wake screen + loop tersimpan\n"
         "  tvplay stop                  Stop\n"
@@ -1490,9 +1489,7 @@ static void usage(void){
         "  TVPLAY_REPEAT  overrides 1/0 untuk loop otomatis saat play/ensure\n\n"
         "Contoh:\n"
         "  tvplay play -r cuma kamu versi reggae\n"
-        "  tvplay play -n 2 suara marmut\n"
         "  tvplay next\n"
-        "  tvplay pick 3\n"
         "  tvplay vol 10\n");
 }
 
@@ -1595,8 +1592,6 @@ static int leave_watch(int fd){
 static const char *g_query_text = NULL;
 /* id video yang benar-benar dibuka (bisa beda upload dari id yang diminta) */
 static char g_last_open_vid[16] = {0};
-/* indeks hasil pencarian yang dipilih (1-based; default 1 = baris/kartu teratas) */
-static int g_result_index = 1;
 
 static int cmd_play(int *fdp, int *portp, const char *query){
     int fd=*fdp;
@@ -2606,198 +2601,34 @@ static int ensure_home(int fd){
 /* Ketuk hasil pencarian ke-N (1-based, urutan atas-ke-bawah lalu kiri-ke-kanan).
    Default N=1 = kartu paling atas. Tidak ada patokan videoId: YouTube sering
    menampilkan upload lain untuk judul yang sama. */
-static void send_enter_key(int fd){
-    static const char *down="{\"type\":\"rawKeyDown\",\"windowsVirtualKeyCode\":13,\"nativeVirtualKeyCode\":13,\"key\":\"Enter\",\"code\":\"Enter\"}";
-    static const char *up="{\"type\":\"keyUp\",\"windowsVirtualKeyCode\":13,\"nativeVirtualKeyCode\":13,\"key\":\"Enter\",\"code\":\"Enter\"}";
-    char *r=cdp_call(fd,"Input.dispatchKeyEvent",down,3000); if(r) free(r);
-    r=cdp_call(fd,"Input.dispatchKeyEvent",up,3000); if(r) free(r);
-}
-static void send_arrow_key(int fd, const char *key, const char *code, int vk){
-    char down[256], up[256];
-    snprintf(down,sizeof(down),"{\"type\":\"rawKeyDown\",\"windowsVirtualKeyCode\":%d,\"nativeVirtualKeyCode\":%d,\"key\":\"%s\",\"code\":\"%s\"}", vk,vk,key,code);
-    snprintf(up,sizeof(up),"{\"type\":\"keyUp\",\"windowsVirtualKeyCode\":%d,\"nativeVirtualKeyCode\":%d,\"key\":\"%s\",\"code\":\"%s\"}", vk,vk,key,code);
-    char *r=cdp_call(fd,"Input.dispatchKeyEvent",down,3000); if(r) free(r);
-    r=cdp_call(fd,"Input.dispatchKeyEvent",up,3000); if(r) free(r);
-}
-
-static void pick_reset_scroll(int fd){
-    /* Reset horizontal shelf scroll agar urutan/index konsisten.
-       Jangan blur/reset scrollTop (bikin fokus hilang & halaman loncat/scroll liar). */
-    (void)eval_value(fd,
-        "(function(){try{"
-        "var sels=['ytlr-search-shelf-renderer','#contents','.ytHorizontalListViewModelItems','ytlr-shelf-renderer','yt-horizontal-list-renderer'];"
-        "for(var si=0;si<sels.length;si++){var c=document.querySelectorAll(sels[si]);"
-        " for(var i=0;i<c.length;i++){var e=c[i]; if(e.scrollLeft>0) e.scrollLeft=0; }}"
-        "var sc=document.querySelectorAll('[style*=\"overflow\"]');"
-        "for(var i=0;i<sc.length && i<80;i++){ if(sc[i].scrollLeft>0) sc[i].scrollLeft=0; }"
-        "return 'ok';}catch(e){return 'err';}})()",
-        2500);
-    usleep(120000);
-}
-
-static void pick_scroll_into_view(int fd, int want){
-    /* Scroll minimum agar target terlihat; hindari ArrowDown (menyebabkan scroll liar). */
-    char expr[1700];
-    snprintf(expr,sizeof(expr),
-        "(function(){var want=%d;"
-        "var sel='yt-lockup-view-model,ytlr-shorts-lockup-view-model,shorts-lockup-view-model,ytm-shorts-lockup-view-model';"
-        "var ls=document.querySelectorAll(sel); var items=[];"
-        "for(var i=0;i<ls.length;i++){var e=ls[i],b=e.getBoundingClientRect(); if(b.width<120||b.height<120)continue;"
-        "items.push({e:e,top:Math.round(b.top),left:Math.round(b.left)});}"
-        "items.sort(function(a,b){var ra=Math.round(a.top/80),rb=Math.round(b.top/80); if(ra!==rb) return ra-rb; return a.left-b.left;});"
-        "if(!items.length) return 'none'; var idx=Math.min(want,items.length)-1; var t=items[idx].e;"
-        "try{t.scrollIntoView({block:'nearest',inline:'nearest'});}catch(_){try{t.scrollIntoView(false);}catch(__){}}"
-        "return 'ok';})()", want);
-    char *r=eval_value(fd,expr,2500); if(r) free(r);
-    usleep(280000);
-}
-
-static int pick_read_layout(int fd, int want, int *n, int *idx, int *tr, int *tc, int *fi, int *fr, int *fc, int *vis, int *tx, int *ty){
-    *n=*idx=*tr=*tc=*fi=*fr=*fc=0; *vis=0; *tx=*ty=0;
-    char expr[3200];
-    snprintf(expr,sizeof(expr),
-        "(function(){var want=%d;"
-        "var sel='yt-lockup-view-model,ytlr-shorts-lockup-view-model,shorts-lockup-view-model,ytm-shorts-lockup-view-model';"
-        "var ls=document.querySelectorAll(sel);"
-        "var items=[];var ae=document.activeElement;"
-        "for(var i=0;i<ls.length;i++){var e=ls[i],b=e.getBoundingClientRect(); if(b.width<120||b.height<120)continue;"
-        "var cx=Math.round(b.left+b.width/2),cy=Math.round(b.top+b.height*0.33);"
-        "var foc=(ae&&(e===ae||e.contains(ae)))?1:0;"
-        "items.push({i:i,x:cx,y:cy,top:Math.round(b.top),left:Math.round(b.left),f:foc});}"
-        "items.sort(function(a,b){var ra=Math.round(a.top/80),rb=Math.round(b.top/80); if(ra!==rb) return ra-rb; return a.left-b.left;});"
-        "if(!items.length) return JSON.stringify({n:0});"
-        "function rc(list,it){var rowTop=Math.round(it.top/80);var col=0,row=0;var rows=[];var seen={};"
-        " for(var k=0;k<list.length;k++){var rt=Math.round(list[k].top/80); if(!seen[rt]){seen[rt]=1;rows.push(rt);} }"
-        " rows.sort(function(a,b){return a-b;}); for(var k=0;k<rows.length;k++){if(rows[k]===rowTop){row=k;break;}}"
-        " for(var k=0;k<list.length;k++){if(Math.round(list[k].top/80)===rowTop){ if(list[k].i===it.i) break; col++; }} return {row:row,col:col}; }"
-        "var fidx=-1; for(var k=0;k<items.length;k++){ if(items[k].f){fidx=k+1;break;} }"
-        "if(fidx<0){ for(var k=0;k<items.length;k++){ var cls=(ls[items[k].i].className||'').toString(); if(cls.indexOf('zylon-focus')>=0){fidx=k+1;break;} } }"
-        "if(fidx<0) fidx=0;"
-        "var idx=Math.min(want,items.length)-1; var it=items[idx]; var t=rc(items,it);"
-        "var fr=0,fc=0; if(fidx>0){ var p=rc(items,items[fidx-1]); fr=p.row; fc=p.col; }"
-        "else { for(var k=0;k<items.length;k++){ if(items[k].f){ var p=rc(items,items[k]); fr=p.row; fc=p.col; break; } } }"
-        "var vis=(it.y>=170&&it.y<=1030&&it.x>=60&&it.x<=1860)?1:0;"
-        "return JSON.stringify({n:items.length,idx:idx+1,tr:t.row,tc:t.col,fi:fidx,fr:fr,fc:fc,vis:vis,tx:it.x,ty:it.y});})()", want);
-    char *r=eval_value(fd,expr,3000);
-    if(!r) return -1;
-    const char *p;
-    p=strstr(r,"\"n\":"); if(p) *n=atoi(p+4);
-    p=strstr(r,"\"idx\":"); if(p) *idx=atoi(p+6);
-    p=strstr(r,"\"tr\":"); if(p) *tr=atoi(p+5);
-    p=strstr(r,"\"tc\":"); if(p) *tc=atoi(p+5);
-    p=strstr(r,"\"fi\":"); if(p) *fi=atoi(p+5);
-    p=strstr(r,"\"fr\":"); if(p) *fr=atoi(p+5);
-    p=strstr(r,"\"fc\":"); if(p) *fc=atoi(p+5);
-    p=strstr(r,"\"vis\":"); if(p) *vis=atoi(p+6);
-    p=strstr(r,"\"tx\":"); if(p) *tx=atoi(p+5);
-    p=strstr(r,"\"ty\":"); if(p) *ty=atoi(p+5);
-    free(r);
-    return 0;
-}
-
-static int pick_result_any(int fd, int tries, int delay_ms, char *outid, size_t cap, int pick_index){
+static int pick_result_any(int fd, int tries, int delay_ms, char *outid, size_t cap){
     if(outid && cap) outid[0]=0;
-    if(pick_index < 1) pick_index = 1;
-    pick_reset_scroll(fd);
-    sleep_ms(200);
     for(int i=0;i<tries;i++){
         if(i) sleep_ms(delay_ms);
-        int n=0,idx=0,tr=0,tc=0,fi=0,fr=0,fc=0,vis=0,tx=0,ty=0;
-        if(pick_read_layout(fd,pick_index,&n,&idx,&tr,&tc,&fi,&fr,&fc,&vis,&tx,&ty)!=0) continue;
-        if(n<=0) continue;
-
-        /* sudah tepat di target */
-        if(fi==idx && idx>0){
-            fprintf(stderr,"[tvplay] pilih hasil #%d/%d (sudah fokus)\n", idx, n);
-            send_enter_key(fd);
+        /* Kartu hasil YouTube TV TIDAK punya a[href] (terverifikasi), jadi
+           dipilih lewat koordinat: kartu paling atas, lalu paling kiri. */
+        char *r=eval_value(fd,
+            "(function(){var ls=document.querySelectorAll('yt-lockup-view-model'),best=null,n=0;"
+            "for(var i=0;i<ls.length;i++){var e=ls[i],b=e.getBoundingClientRect();"
+            "if(b.width<300||b.height<180)continue;"
+            "var cx=Math.round(b.left+b.width/2);"
+            "var cy=Math.round(b.top+b.height*0.33);"
+            "if(cy<170||cy>1030||cx<40||cx>1880)continue;"
+            "var el=document.elementFromPoint(cx,cy);"
+            "if(!el||!(el===e||e.contains(el)))continue;"
+            "n++;"
+            "if(!best||cy<best.y-40||(Math.abs(cy-best.y)<=40&&cx<best.x))best={x:cx,y:cy};}"
+            "return best?JSON.stringify({x:best.x,y:best.y,n:n}):JSON.stringify({n:n});})()",2500);
+        if(!r) continue;
+        const char *px=strstr(r,"\"x\":"); const char *py=strstr(r,"\"y\":");
+        int x=0,y=0;
+        if(px&&py){ x=atoi(px+4); y=atoi(py+4); }
+        free(r);
+        if(x>0&&y>0){
+            fprintf(stderr,"[tvplay] klik kartu hasil teratas di (%d,%d)\n", x, y);
+            g_tap_site="hasil-teratas"; cdp_tap(fd,x,y);
             return 0;
         }
-
-        /* target terlihat: klik koordinat kartu (paling langsung, hindari drift fokus) */
-        if(vis && tx>0 && ty>0){
-            fprintf(stderr,"[tvplay] klik kartu hasil #%d/%d di (%d,%d)\n", idx, n, tx, ty);
-            g_tap_site="hasil"; cdp_tap(fd,tx,ty);
-            return 0;
-        }
-
-        /* target offscreen: scrollIntoView lalu klik koordinat (hindari ArrowDown/Up yang bikin scroll liar) */
-        pick_scroll_into_view(fd, pick_index);
-        if(pick_read_layout(fd,pick_index,&n,&idx,&tr,&tc,&fi,&fr,&fc,&vis,&tx,&ty)==0 && n>0){
-            if(vis && tx>0 && ty>0){
-                fprintf(stderr,"[tvplay] scroll+klik kartu hasil #%d/%d di (%d,%d)\n", idx, n, tx, ty);
-                g_tap_site="hasil"; cdp_tap(fd,tx,ty);
-                return 0;
-            }
-        }
-        /* fallback: PageDown terbatas (tanpa fokus Arrow) */
-        for(int pg=0; pg<3; pg++){
-            send_arrow_key(fd,"PageDown","PageDown",34); sleep_ms(260);
-            if(pick_read_layout(fd,pick_index,&n,&idx,&tr,&tc,&fi,&fr,&fc,&vis,&tx,&ty)==0 && n>0 && vis && tx>0 && ty>0){
-                fprintf(stderr,"[tvplay] pageDown+klik kartu hasil #%d/%d di (%d,%d)\n", idx, n, tx, ty);
-                g_tap_site="hasil"; cdp_tap(fd,tx,ty);
-                return 0;
-            }
-        }
-
-        /* fallback terakhir: navigasi spatial (hanya bila masih perlu) */
-        if(fi<=0){
-            send_arrow_key(fd,"ArrowDown","ArrowDown",40); sleep_ms(180);
-            pick_read_layout(fd,pick_index,&n,&idx,&tr,&tc,&fi,&fr,&fc,&vis,&tx,&ty);
-        }
-        if(fi<=0){
-            fprintf(stderr,"[tvplay] fokus hasil tidak terdeteksi, batalkan pick #%d\n", pick_index);
-            return -1;
-        }
-        {
-            int dr = tr - fr;
-            if(dr>0){ for(int k=0;k<dr && k<6;k++){ send_arrow_key(fd,"ArrowDown","ArrowDown",40); sleep_ms(180); } }
-            else if(dr<0){ for(int k=0;k<-dr && k<4;k++){ send_arrow_key(fd,"ArrowUp","ArrowUp",38); sleep_ms(150); } }
-            pick_read_layout(fd,pick_index,&n,&idx,&tr,&tc,&fi,&fr,&fc,&vis,&tx,&ty);
-            if(fi>0){
-                int dc = tc - fc;
-                if(dc>0){ for(int k=0;k<dc && k<12;k++){ send_arrow_key(fd,"ArrowRight","ArrowRight",39); sleep_ms(180); } }
-                else if(dc<0){ for(int k=0;k<-dc && k<12;k++){ send_arrow_key(fd,"ArrowLeft","ArrowLeft",37); sleep_ms(150); } }
-            } else {
-                for(int k=0;k<12;k++){ send_arrow_key(fd,"ArrowLeft","ArrowLeft",37); sleep_ms(80); }
-                for(int k=0;k<tc && k<12;k++){ send_arrow_key(fd,"ArrowRight","ArrowRight",39); sleep_ms(180); }
-            }
-        }
-
-        /* koreksi kecil: pastikan fokus benar-benar di target sebelum Enter */
-        int ok_focus=0;
-        for(int attempt=0; attempt<6; attempt++){
-            sleep_ms(220);
-            int n2=0,idx2=0,tr2=0,tc2=0,fi2=0,fr2=0,fc2=0,vis2=0,tx2=0,ty2=0;
-            if(pick_read_layout(fd,pick_index,&n2,&idx2,&tr2,&tc2,&fi2,&fr2,&fc2,&vis2,&tx2,&ty2)!=0) break;
-            n=n2; idx=idx2;
-            if(fi2==idx2 && idx2>0){ ok_focus=1; break; }
-            if(fi2<=0 || n2<=0) break;
-            int dr = tr2 - fr2;
-            int dc = tc2 - fc2;
-            fprintf(stderr,"[tvplay] koreksi fokus: sekarang #%d target #%d (dr=%d dc=%d)\n", fi2, idx2, dr, dc);
-            if(dr==0 && dc==0) { ok_focus=1; break; }
-            if(dr>0){ for(int k=0;k<dr && k<6;k++){ send_arrow_key(fd,"ArrowDown","ArrowDown",40); sleep_ms(170); } }
-            else if(dr<0){ for(int k=0;k<-dr && k<6;k++){ send_arrow_key(fd,"ArrowUp","ArrowUp",38); sleep_ms(150); } }
-            pick_read_layout(fd,pick_index,&n2,&idx2,&tr2,&tc2,&fi2,&fr2,&fc2,&vis2,&tx2,&ty2);
-            if(fi2>0){
-                dc = tc2 - fc2;
-                if(dc>0){ for(int k=0;k<dc && k<10;k++){ send_arrow_key(fd,"ArrowRight","ArrowRight",39); sleep_ms(170); } }
-                else if(dc<0){ for(int k=0;k<-dc && k<10;k++){ send_arrow_key(fd,"ArrowLeft","ArrowLeft",37); sleep_ms(140); } }
-            }
-        }
-        int n3=0,idx3=0,tr3=0,tc3=0,fi3=0,fr3=0,fc3=0,vis3=0,tx3=0,ty3=0;
-        if(pick_read_layout(fd,pick_index,&n3,&idx3,&tr3,&tc3,&fi3,&fr3,&fc3,&vis3,&tx3,&ty3)==0 && fi3==idx3 && idx3>0) ok_focus=1;
-        if(!ok_focus){
-            if(fi3>0 && idx3>0 && fi3!=idx3){
-                fprintf(stderr,"[tvplay] fokus tidak tepat (fokus=#%d target=#%d), batalkan Enter\n", fi3, idx3);
-                return -1;
-            }
-            fprintf(stderr,"[tvplay] fokus target #%d tidak bisa dikonfirmasi (fokus=%d), batalkan Enter\n", idx3>0?idx3:pick_index, fi3);
-            return -1;
-        }
-        fprintf(stderr,"[tvplay] pilih hasil #%d/%d (fokus terkonfirmasi)\n", idx3>0?idx3:(idx>0?idx:pick_index), n3>0?n3:n);
-        send_enter_key(fd);
-        return 0;
     }
     return -1;
 }
@@ -2836,19 +2667,19 @@ static int open_watch_search(int fd, const char *id, const char *query){
             if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] pencarian: gagal menjalankan pencarian\n");
             continue;
         }
-        /* tidak ada patokan videoId: putar hasil pilihan (default #1 = teratas).
+        /* tidak ada patokan videoId: putar hasil teratas.
            Hasil pencarian YouTube TV baru ter-render ~3-4 detik setelah
            submit, jadi tunggu sampai ~10 detik sebelum menyerah. */
         char gotid[16]={0};
         /* Poll cepat: hasil biasanya muncul ~1-3s setelah submit. Interval 120ms
            (dulu 400ms) supaya klik terjadi segera setelah kartu ter-render, tanpa
            memangkas window total (~7.2s). */
-        if(pick_result_any(fd,60,120,gotid,sizeof(gotid),g_result_index)>=0 && wait_watch_any(fd)==0){
+        if(pick_result_any(fd,60,120,gotid,sizeof(gotid))>=0 && wait_watch_any(fd)==0){
             pstate st; memset(&st,0,sizeof(st));
             if(read_state(fd,&st)==0 && on_watch(&st) && st.vid[0])
                 snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",st.vid);
-            fprintf(stderr,"[tvplay] watch dibuka via hasil pencarian #%d (%s, tanpa reload)\n",
-                    g_result_index, g_last_open_vid[0]?g_last_open_vid:"?");
+            fprintf(stderr,"[tvplay] watch dibuka via hasil pencarian teratas (%s, tanpa reload)\n",
+                    g_last_open_vid[0]?g_last_open_vid:"?");
             return 0;
         }
         /* pencarian bisa belum benar-benar dijalankan (belum ada hasil):
@@ -2861,12 +2692,12 @@ static int open_watch_search(int fd, const char *id, const char *query){
                 sleep_ms(300);
             }
         }
-        if(pick_result_any(fd,30,120,gotid,sizeof(gotid),g_result_index)>=0 && wait_watch_any(fd)==0){
+        if(pick_result_any(fd,30,120,gotid,sizeof(gotid))>=0 && wait_watch_any(fd)==0){
             pstate st; memset(&st,0,sizeof(st));
             if(read_state(fd,&st)==0 && on_watch(&st) && st.vid[0])
                 snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",st.vid);
-            fprintf(stderr,"[tvplay] watch dibuka via hasil pencarian #%d (%s, tanpa reload)\n",
-                    g_result_index, g_last_open_vid[0]?g_last_open_vid:"?");
+            fprintf(stderr,"[tvplay] watch dibuka via hasil pencarian teratas (%s, tanpa reload)\n",
+                    g_last_open_vid[0]?g_last_open_vid:"?");
             return 0;
         }
         if(getenv("TVPLAY_DEBUG")){
@@ -3172,80 +3003,6 @@ static int cmd_nextprev(int fd, int is_next){
 
 /* pilih kartu hasil pencarian ke-N tanpa mengetik ulang.
    Kalau sedang di halaman watch, BACK ke halaman hasil pencarian dulu. */
-static int cmd_pick(int fd, int n){
-    if(n < 1) n = 1;
-    pstate s; memset(&s,0,sizeof(s));
-    if(read_state(fd,&s)!=0){ fprintf(stderr,"error: gagal baca status\n"); return 1; }
-
-    if(on_watch(&s)){
-        fprintf(stderr,"[tvplay] kembali ke hasil pencarian (tanpa ketik ulang)...\n");
-        /* BACK dari watch biasanya kembali ke #/search?... */
-        send_back_key(fd);
-        int on_search=0;
-        for(int i=0;i<20;i++){
-            sleep_ms(250);
-            pstate t; memset(&t,0,sizeof(t));
-            if(read_state(fd,&t)!=0) continue;
-            if(!on_watch(&t) && strstr(t.hash,"search")){ on_search=1; break; }
-            if(!on_watch(&t) && !strcmp(t.hash,"#/")){ /* overshoot ke beranda */ break; }
-        }
-        if(!on_search){
-            /* coba sekali lagi: mungkin masih watch */
-            memset(&s,0,sizeof(s)); read_state(fd,&s);
-            if(on_watch(&s)){
-                send_back_key(fd);
-                for(int i=0;i<20;i++){
-                    sleep_ms(250);
-                    pstate t; memset(&t,0,sizeof(t));
-                    if(read_state(fd,&t)!=0) continue;
-                    if(!on_watch(&t) && strstr(t.hash,"search")){ on_search=1; break; }
-                    if(!on_watch(&t) && !strcmp(t.hash,"#/")) break;
-                }
-            } else {
-                /* sudah di non-watch; cek apakah search */
-                if(strstr(s.hash,"search")) on_search=1;
-            }
-        }
-        if(!on_search){
-            /* cek status terakhir */
-            pstate t; memset(&t,0,sizeof(t)); read_state(fd,&t);
-            if(strstr(t.hash,"search")) on_search=1;
-            else {
-                fprintf(stderr,"error: tidak bisa kembali ke hasil pencarian (hash=%s). Jalankan play dengan query.\n", t.hash[0]?t.hash:"?");
-                return 1;
-            }
-        }
-        /* beri waktu hasil render */
-        sleep_ms(400);
-    } else if(!strstr(s.hash,"search")){
-        fprintf(stderr,"error: bukan di halaman hasil pencarian (hash=%s). Jalankan play dulu.\n", s.hash[0]?s.hash:"?");
-        return 1;
-    }
-
-    char gotid[16]={0};
-    if(pick_result_any(fd,40,150,gotid,sizeof(gotid),n)<0){
-        fprintf(stderr,"error: tidak menemukan kartu hasil #%d\n", n);
-        return 1;
-    }
-    if(wait_watch_any(fd)!=0){
-        fprintf(stderr,"error: kartu diklik tapi halaman watch tidak terbuka\n");
-        return 1;
-    }
-    pstate st; memset(&st,0,sizeof(st));
-    if(read_state(fd,&st)==0 && on_watch(&st) && st.vid[0])
-        snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",st.vid);
-    /* tunggu player jalan */
-    for(int i=0;i<10;i++){
-        sleep_ms(300);
-        read_state(fd,&st);
-        if(!st.paused && st.t>0.2 && st.dur>1.0) break;
-    }
-    /* pastikan loop on sesuai preferensi tersimpan */
-    if(saved_loop()==1) apply_loop(fd,1);
-    printf("OK=true vid=%s t=%.1f dur=%.1f paused=%s pick=%d title=%s\n",
-        st.vid, st.t, st.dur, (st.paused==1?"true":(st.paused==0?"false":"unknown")), n, st.title);
-    return 0;
-}
 
 static int cmd_repeat(int fd, int argc, char **argv, int argi){
     const char *mode = (argi < argc) ? argv[argi] : "get";
@@ -3376,8 +3133,7 @@ static int cmd_needs_cdp(const char *cmd){
            !strcmp(cmd,"loop")||!strcmp(cmd,"seek")||!strcmp(cmd,"pause")||
            !strcmp(cmd,"stop")||!strcmp(cmd,"back")||!strcmp(cmd,"rewind")||
            !strcmp(cmd,"fwd")||!strcmp(cmd,"forward")||!strcmp(cmd,"ff")||
-           !strcmp(cmd,"next")||!strcmp(cmd,"prev")||!strcmp(cmd,"previous")||
-           !strcmp(cmd,"pick");
+           !strcmp(cmd,"next")||!strcmp(cmd,"prev")||!strcmp(cmd,"previous");
 }
 
 int main(int argc, char **argv){
@@ -3400,12 +3156,10 @@ int main(int argc, char **argv){
            !strcmp(argv[1],"seek")||!strcmp(argv[1],"back")||!strcmp(argv[1],"rewind")||
            !strcmp(argv[1],"fwd")||!strcmp(argv[1],"forward")||!strcmp(argv[1],"ff")||
            !strcmp(argv[1],"ensure")||!strcmp(argv[1],"wake")||!strcmp(argv[1],"front")||
-           !strcmp(argv[1],"watch")||!strcmp(argv[1],"next")||!strcmp(argv[1],"prev")||!strcmp(argv[1],"previous")||
-           !strcmp(argv[1],"pick")||!strcmp(argv[1],"result")||!strcmp(argv[1],"pilih")){
+           !strcmp(argv[1],"watch")||!strcmp(argv[1],"next")||!strcmp(argv[1],"prev")||!strcmp(argv[1],"previous")){
             cmd=argv[1]; argi=2;
             if(!strcmp(cmd,"wake")) cmd="ensure";
             if(!strcmp(cmd,"previous")) cmd="prev";
-            if(!strcmp(cmd,"result")||!strcmp(cmd,"pilih")) cmd="pick";
         } else {
             /* treat all args as query */
             cmd="play"; argi=1;
@@ -3438,20 +3192,12 @@ int main(int argc, char **argv){
     if(!strcmp(cmd,"vol")||!strcmp(cmd,"volume")) return cmd_vol(argc, argv, argi);
     if(!strcmp(cmd,"mute")) return cmd_mute(argc, argv, argi);
 
-    /* flag play/watch: -r/--repeat/--loop, -n/--result <N> */
+    /* flag play/watch: -r/--repeat/--loop */
     if(!strcmp(cmd,"play")||!strcmp(cmd,"watch")){
         int w=argi;
         for(int i=argi;i<argc;i++){
-            if(!strcmp(argv[i],"-r")||!strcmp(argv[i],"--repeat")||!strcmp(argv[i],"--loop")){
-                OPT_LOOP=1;
-            } else if((!strcmp(argv[i],"-n")||!strcmp(argv[i],"--result")||!strcmp(argv[i],"--pick")) && i+1<argc){
-                g_result_index = atoi(argv[++i]);
-                if(g_result_index < 1) g_result_index = 1;
-            } else if(!strncmp(argv[i],"--result=",9)){
-                g_result_index = atoi(argv[i]+9); if(g_result_index < 1) g_result_index = 1;
-            } else {
-                argv[w++]=argv[i];
-            }
+            if(!strcmp(argv[i],"-r")||!strcmp(argv[i],"--repeat")||!strcmp(argv[i],"--loop")) OPT_LOOP=1;
+            else argv[w++]=argv[i];
         }
         argc=w;
     }
@@ -3477,14 +3223,14 @@ int main(int argc, char **argv){
         }
     }
 
-    int auto_launch = (!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"resume")||!strcmp(cmd,"front")||!strcmp(cmd,"watch")||!strcmp(cmd,"next")||!strcmp(cmd,"prev")||!strcmp(cmd,"pick"));
+    int auto_launch = (!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"resume")||!strcmp(cmd,"front")||!strcmp(cmd,"watch")||!strcmp(cmd,"next")||!strcmp(cmd,"prev"));
     if(fd<0) fd=connect_cdp(auto_launch);
     if(fd<0){ if(!strcmp(cmd,"watch")) watch_pid_clear(getpid()); return 1; }
     if(port<=0) port=get_port();
     TMARK("main:get_port");
 
     /* minimize = webview hidden: bangunkan dulu untuk perintah yang butuh playback */
-    if(!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"resume")||!strcmp(cmd,"watch")||!strcmp(cmd,"next")||!strcmp(cmd,"prev")||!strcmp(cmd,"pick")){
+    if(!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"resume")||!strcmp(cmd,"watch")||!strcmp(cmd,"next")||!strcmp(cmd,"prev")){
         if(wake_screen(&fd,&port)!=0){
             fprintf(stderr,"error: gagal membangunkan webview (minimize?)\n");
             if(!strcmp(cmd,"watch")) watch_pid_clear(getpid());
@@ -3493,7 +3239,7 @@ int main(int argc, char **argv){
     }
 
     /* play/ensure: pastikan modul YouTube aktif (bisa klik kartu TizenTube) */
-    if(!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"watch")||!strcmp(cmd,"next")||!strcmp(cmd,"prev")||!strcmp(cmd,"pick")){
+    if(!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"watch")||!strcmp(cmd,"next")||!strcmp(cmd,"prev")){
         if(ensure_youtube_page(&fd)!=0){
             fprintf(stderr,"error: gagal memastikan halaman YouTube aktif\n");
             if(!strcmp(cmd,"watch")) watch_pid_clear(getpid());
@@ -3522,10 +3268,6 @@ int main(int argc, char **argv){
         rc=cmd_nextprev(fd, 1);
     } else if(!strcmp(cmd,"prev")){
         rc=cmd_nextprev(fd, 0);
-    } else if(!strcmp(cmd,"pick")){
-        int n = (argi < argc) ? atoi(argv[argi]) : 1;
-        if(n < 1) n = 1;
-        rc = cmd_pick(fd, n);
     } else if(!strcmp(cmd,"repeat")||!strcmp(cmd,"loop")){
         rc=cmd_repeat(fd, argc, argv, argi);
     } else if(!strcmp(cmd,"seek")){
