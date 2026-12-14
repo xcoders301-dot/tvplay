@@ -1376,7 +1376,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
     pstate s0; memset(&s0,0,sizeof(s0));
     int pre_opened=0, from_watch=0;
     if(read_state(fd,&s0)==0 && on_watch(&s0) && strcmp(s0.vid,id)!=0){
-        fprintf(stderr,"[tvplay] halaman watch memutar video lain (%s) -> judul/metadata tidak sinkron, ulang navigasi dari beranda\n", s0.vid);
+        fprintf(stderr,"[tvplay] halaman watch memutar video lain (%s) -> keluar dulu, target dibuka lewat pencarian\n", s0.vid);
         from_watch=1;
         if(leave_watch(fd)==0){
             if(getenv("TVPLAY_DEBUG")){
@@ -2048,16 +2048,21 @@ static int kb_tap(int fd, char *map, size_t cap, const char *label){
 }
 
 static int kb_clear(int fd, char *map, size_t cap){
-    for(int i=0;i<64;i++){
+    /* Tombol HAPUS di keyboard layar mengosongkan SELURUH teks dalam satu
+       ketukan (sudah diverifikasi). Jangan pernah mengetuk HAPUS berkali-kali
+       tanpa cek: dulu 25 ketukan buta mendarat di thumbnail hasil video lain. */
+    for(int i=0;i<3;i++){
         char *cur=searchbox_text(fd);
         int n=cur?(int)strlen(cur):0;
         free(cur);
         if(n<=0) return 0;
-        if(kb_tap(fd,map,cap,"HAPUS")!=0) return -1;
-        sleep_ms(90);
+        if(kb_fetch(fd,map,cap)!=0 || !kb_has(map,"HAPUS")) return -1;
+        if(kb_tap_mode(fd,map,"HAPUS",0)!=0) return -1;
+        sleep_ms(260);
         char *now=searchbox_text(fd);
         int m=now?(int)strlen(now):0;
         free(now);
+        if(m<=0) return 0;
         if(m>=n){
             if(getenv("TVPLAY_DEBUG"))
                 fprintf(stderr,"[tvplay] HAPUS tidak mengurangi teks (%d->%d) -> berhenti\n", n, m);
@@ -2149,19 +2154,22 @@ static int kb_prefix_ok(int fd, const char *want, int k){
 }
 
 static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
+    (void)id;
     if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] kb_type_scan mulai: %s\n", q);
     char map[6144], want[512];
     expect_text(q,want,sizeof(want));
     int wl=(int)strlen(want);
     int dbg=getenv("TVPLAY_DEBUG")!=NULL;
     double t0=dbg?now_ms():0.0;
+    /* papan tombol harus benar-benar terlihat (kb_fetch hanya memuat tombol
+       yang lolos hit-test) */
     int got_map=0;
-    for(int i=0;i<3 && !got_map;i++){
-        if(i) sleep_ms(300);
+    for(int i=0;i<6 && !got_map;i++){
+        if(i) sleep_ms(200);
         if(kb_fetch(fd,map,sizeof(map))==0 && kb_has(map,"TELUSURI")) got_map=1;
     }
     if(!got_map){
-        if(dbg) fprintf(stderr,"[tvplay] pencarian: papan tombol tidak terbaca (timeout)\n");
+        if(dbg) fprintf(stderr,"[tvplay] pencarian: papan tombol tidak terlihat (timeout)\n");
         return -1;
     }
     if(kb_clear(fd,map,sizeof(map))!=0){
@@ -2179,25 +2187,25 @@ static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
         else continue;
         int done=0;
         for(int attempt=0; attempt<4 && !done; attempt++){
-            if(digit) key_char(fd,(char)c);
-            else{
-                if(kb_lookup(map,label,0,NULL,NULL)!=0) kb_fetch(fd,map,sizeof(map));
+            if(digit){
+                /* angka tidak ada di layout huruf: pakai event keyboard, lalu
+                   verifikasi (event bisa hilang) */
+                key_char(fd,(char)c);
+                sleep_ms(220);
+            }else{
+                /* koordinat keyboard bisa bergeser saat panel saran berubah:
+                   ambil ulang peta tiap karakter, jangan pakai peta lama */
+                if(kb_fetch(fd,map,sizeof(map))!=0 || kb_lookup(map,label,0,NULL,NULL)!=0){
+                    if(ensure_search_open(fd)!=0) return -1;
+                    if(kb_fetch(fd,map,sizeof(map))!=0) return -1;
+                }
                 if(kb_tap_mode(fd,map,label,attempt==0?1:0)!=0){
                     if(ensure_search_open(fd)!=0) return -1;
-                    kb_fetch(fd,map,sizeof(map));
                     continue;
                 }
+                sleep_ms(attempt==0?delay_ms:180);
             }
-            sleep_ms(attempt==0?delay_ms:160);
             done = kb_prefix_ok(fd,want,k+1);
-            if(!done){
-                /* kotak hilang sesaat (re-render/animasi)? buka lagi */
-                char *gt=searchbox_text(fd);
-                if(!gt){
-                    if(ensure_search_open(fd)!=0) return -1;
-                    kb_fetch(fd,map,sizeof(map));
-                } else free(gt);
-            }
         }
         if(!done){
             char *got=searchbox_text(fd);
@@ -2207,14 +2215,6 @@ static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
             return -1;
         }
         k++;
-        if((k%3)==0){
-            int x=0,y=0;
-            if(find_target_tile(fd,id,1,0,&x,&y)==0){
-                fprintf(stderr,"[tvplay] tile target muncul saat mengetik (%d,%d)\n", x, y);
-                cdp_tap(fd,x,y);
-                return 0;
-            }
-        }
     }
     if(dbg){
         char *got=searchbox_text(fd);
@@ -2234,18 +2234,88 @@ static int wait_watch_target(int fd, const char *id){
     return -1;
 }
 
+/* Jalankan pencarian setelah teks diketik: ketuk baris saran yang teksnya persis
+   query (YouTube TV menjalankan pencarian saat saran dipilih). Kalau tidak ada,
+   pakai tombol TELUSURI di papan tombol. */
+static int submit_search(int fd, const char *query){
+    char want[512];
+    expect_text(query,want,sizeof(want));
+    char expr[1400];
+    snprintf(expr,sizeof(expr),
+        "(function(){var q='%s';var es=document.querySelectorAll('yt-button-container'),best=null;"
+        "for(var i=0;i<es.length;i++){var e=es[i];"
+        "var t=(e.innerText||'').replace(/\\s+/g,' ').trim().toLowerCase();if(t!==q)continue;"
+        "var b=e.getBoundingClientRect();if(b.width<200||b.height<30)continue;"
+        "var cx=Math.round(b.left+b.width/2),cy=Math.round(b.top+b.height/2);"
+        "var h=document.elementFromPoint(cx,cy);"
+        "if(!h||!(h===e||e.contains(h)||(h.contains&&h.contains(e))))continue;"
+        "best={x:cx,y:cy};break;}"
+        "return best?JSON.stringify(best):'';})()", want);
+    char *r=eval_value(fd,expr,2500);
+    if(r){
+        const char *px=strstr(r,"\"x\":"); const char *py=strstr(r,"\"y\":");
+        if(px&&py){
+            int x=atoi(px+4), y=atoi(py+4);
+            if(x>0&&y>0){
+                fprintf(stderr,"[tvplay] jalankan pencarian via saran (%d,%d)\n", x, y);
+                g_tap_site="saran"; cdp_tap(fd,x,y);
+                free(r);
+                return 0;
+            }
+        }
+        free(r);
+    }
+    char map[6144];
+    if(kb_fetch(fd,map,sizeof(map))==0 && kb_has(map,"TELUSURI") && kb_tap_mode(fd,map,"TELUSURI",0)==0)
+        return 0;
+    return -1;
+}
+
+/* Cari hasil pencarian yang PASTI video target: anchor di dalam
+   yt-lockup-view-model yang href-nya memuat v=<id> (bukan cocok-cocokan
+   thumbnail, yang bisa berujung memutar video sebelah). Hasil yang berada di
+   luar layar diklik lewat JS (navigasi internal, tetap tanpa reload). */
+static int pick_result_lockup(int fd, const char *id, int tries, int delay_ms){
+    for(int i=0;i<tries;i++){
+        if(i) sleep_ms(delay_ms);
+        char expr[2000];
+        snprintf(expr,sizeof(expr),
+            "(function(){var id='%s';var ls=document.querySelectorAll('yt-lockup-view-model'),best=null,clicked=0;"
+            "for(var i=0;i<ls.length;i++){var e=ls[i],as=e.querySelectorAll('a[href]'),hit=null;"
+            "for(var j=0;j<as.length;j++){if((as[j].getAttribute('href')||'').indexOf('v='+id)>=0){hit=as[j];break;}}"
+            "if(!hit)continue;var b=e.getBoundingClientRect();if(b.width<200||b.height<120)continue;"
+            "var cx=Math.round(b.left+b.width/2),cy=Math.round(b.top+b.height/2);"
+            "if(cy<120||cy>1050||cx<40||cx>1900){try{hit.click();clicked=1;}catch(err){}break;}"
+            "var h=document.elementFromPoint(cx,cy);"
+            "if(h&&(h===e||e.contains(h)||(h.contains&&h.contains(e)))){best={x:cx,y:cy};break;}}"
+            "return best?JSON.stringify({x:best.x,y:best.y}):(clicked?'{\"clicked\":1}':'');})()", id);
+        char *r=eval_value(fd,expr,2500);
+        if(!r) continue;
+        if(strstr(r,"clicked")){ free(r); return 1; }   /* sudah diklik lewat JS */
+        const char *px=strstr(r,"\"x\":"); const char *py=strstr(r,"\"y\":");
+        int ok=-1, x=0, y=0;
+        if(px&&py){ x=atoi(px+4); y=atoi(py+4); }
+        free(r);
+        if(x>0&&y>0){
+            fprintf(stderr,"[tvplay] klik hasil pencarian yang cocok videoId (%d,%d)\n", x, y);
+            g_tap_site="hasil"; cdp_tap(fd,x,y);
+            ok=0;
+        }
+        if(ok==0) return 0;
+    }
+    return -1;
+}
+
 /* Buka video lewat halaman pencarian YouTube TV: tanpa reload halaman, tanpa
-   splash, dan layer video langsung terpasang. Butuh teks query asli. */
+   splash, metadata benar (route watch dibangun dari hasil yang diklik). */
 static int open_watch_search(int fd, const char *id, const char *query){
     if(!query || !*query) return -1;
-    char *urlid=extract_video_id_from_url(query);
-    if(urlid){ free(urlid); return -1; }
 
     /* Setelah BACK dari watch, layar kadang masih sesaat di route watch
        (transisi). Beri waktu, jangan langsung menyerah -> reload. */
     pstate s; memset(&s,0,sizeof(s));
     int ready=0;
-    for(int i=0;i<8;i++){
+    for(int i=0;i<10;i++){
         memset(&s,0,sizeof(s));
         if(read_state(fd,&s)==0 && !watch_visible(&s)){ ready=1; break; }
         if(i && getenv("TVPLAY_DEBUG"))
@@ -2257,47 +2327,33 @@ static int open_watch_search(int fd, const char *id, const char *query){
         return -1;
     }
 
-    if(ensure_search_open(fd)!=0){
-        if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] pencarian: kotak telusur tidak siap\n");
-        return -1;
-    }
-
-    int x=0,y=0;
-    if(kb_type_scan(fd,query,id,45)==0){
-        if(wait_watch_target(fd,id)==0){
-            fprintf(stderr,"[tvplay] watch dibuka via saran pencarian (tanpa reload)\n");
-            return 0;
+    for(int attempt=0; attempt<2; attempt++){
+        if(ensure_search_open(fd)!=0){
+            if(getenv("TVPLAY_DEBUG"))
+                fprintf(stderr,"[tvplay] pencarian: kotak telusur tidak siap (percobaan %d)\n", attempt+1);
+            sleep_ms(500);
+            continue;
         }
-        return -1;
-    }
-    char map[6144];
-    if(kb_fetch(fd,map,sizeof(map))==0 && kb_tap_mode(fd,map,"TELUSURI",1)==0){
-        if(find_target_tile(fd,id,20,200,&x,&y)==0){
-            fprintf(stderr,"[tvplay] klik hasil pencarian (%d,%d) -> navigasi watch tanpa reload\n", x, y);
-            g_tap_site="hasil"; cdp_tap(fd,x,y);
-            if(wait_watch_target(fd,id)==0) return 0;
+        int r=kb_type_scan(fd,query,id,45);
+        if(r<0){ sleep_ms(400); continue; }
+        if(r==0 && wait_watch_target(fd,id)==0) return 0;
+        if(submit_search(fd,query)!=0){
+            if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] pencarian: gagal menjalankan pencarian\n");
+            continue;
+        }
+        int p=pick_result_lockup(fd,id,14,300);
+        if(p>=0 && wait_watch_target(fd,id)==0){
+            fprintf(stderr,"[tvplay] watch dibuka via hasil pencarian (tanpa reload, tanpa splash)\n");
+            return 0;
         }
         if(getenv("TVPLAY_DEBUG")){
             char *d=eval_value(fd,
-                "(function(){var n=0,ids=[];var im=document.images;"
-                "for(var i=0;i<im.length;i++){var s=im[i].src||'';if(s.indexOf('ytimg')>=0){n++;"
-                "if(ids.length<8)ids.push(s.replace(/^.*\\//,'').slice(0,24));}}"
-                "return JSON.stringify({hash:location.hash,imgs:n,ids:ids,"
-                "txt:(document.body.innerText||'').replace(/\\s+/g,' ').slice(0,120)});})()",2500);
+                "(function(){var ls=document.querySelectorAll('yt-lockup-view-model');"
+                "return JSON.stringify({hash:location.hash,lockups:ls.length,"
+                "txt:(document.body.innerText||'').replace(/\\s+/g,' ').slice(0,140)});})()",2500);
             if(d){ fprintf(stderr,"[tvplay] diagnosa hasil: %s\n", d); free(d); }
         }
-    }
-    /* percobaan kedua: buka lagi kotak telusur lalu ketik lebih lambat */
-    if(ensure_search_open(fd)!=0) return -1;
-    if(kb_type_scan(fd,query,id,150)==0){
-        if(wait_watch_target(fd,id)==0) return 0;
-        return -1;
-    }
-    if(kb_fetch(fd,map,sizeof(map))==0 && kb_tap_mode(fd,map,"TELUSURI",0)==0){
-        if(find_target_tile(fd,id,20,200,&x,&y)==0){
-            cdp_tap(fd,x,y);
-            if(wait_watch_target(fd,id)==0) return 0;
-        }
+        sleep_ms(400);
     }
     return -1;
 }
