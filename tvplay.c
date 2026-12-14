@@ -23,6 +23,7 @@ static const char *TOKEN_PATH = "/root/opencode/samsung_tv_token.json";
 static const char *APP_ID = "xvvl3S1bvH.TizenBrewStandalone";
 static const char *LAST_VID_PATH = "/root/tv/data/last_vid";
 static const char *LOOP_PATH = "/root/tv/data/loop";
+static const char *LAST_POS_PATH = "/root/tv/data/last_pos";
 static int SCAN_LO = 30000;
 static int SCAN_HI = 50000;
 static int SCAN_BATCH = 2048;
@@ -320,6 +321,7 @@ static void write_small_file(const char *path, const char *val){
     FILE *f=fopen(path,"w"); if(!f) return; fputs(val,f); fputc('\n',f); fclose(f);
 }
 static int saved_loop(void){ char b[32]; if(!read_small_file(LOOP_PATH,b,sizeof(b))) return -1; return (b[0]=='1')?1:0; }
+static double saved_pos(void){ char b[32]; if(!read_small_file(LAST_POS_PATH,b,sizeof(b))) return 0; return atof(b); }
 
 static int scan_for_port(void){
     /* scan cepat: connect nonblocking per batch besar, tunggu dengan poll()
@@ -1042,6 +1044,7 @@ static void usage(void){
         "  tvplay play [-r] <judul|id|url>  Cari & putar video (-r/--repeat = loop on)\n"
         "  tvplay ensure                Bangunkan webview (minimize), pulihkan video terakhir, resume, loop\n"
         "  tvplay front                 Paksa tampil ke depan (kill+launch, restore posisi) jika layar di beranda\n"
+        "  tvplay watch [detik]         Pengawal: pulihkan otomatis kalau halaman reset/beranda, audio-only, loop hilang (default 5s)\n"
         "  tvplay status                Status player (vid/t/dur/paused/loop/vis/rs/title), 1 roundtrip\n"
         "  tvplay pause                 Pause\n"
         "  tvplay resume                Resume + wake screen + loop tersimpan\n"
@@ -1520,7 +1523,7 @@ static int cmd_front(int *fdp, int *portp){
     if(s.vid[0]) strncpy(id,s.vid,sizeof(id)-1);
     else read_small_file(LAST_VID_PATH,id,sizeof(id));
     if(!looks_like_video_id(id)){ fprintf(stderr,"error: tidak ada video terakhir\n"); return 1; }
-    double pos = (s.t>1.0? s.t : 0.0);
+    double pos = (s.t>1.0? s.t : saved_pos());
     if(recover_foreground(fdp,portp,id,pos)!=0) return 1;
     for(int i=0;i<10;i++){
         sleep_ms(300);
@@ -1530,6 +1533,146 @@ static int cmd_front(int *fdp, int *portp){
     printf("OK=true vid=%s t=%.1f dur=%.1f paused=%s loop=%s\n",
         s.vid, s.t, s.dur, (s.paused==1?"true":(s.paused==0?"false":"unknown")),
         (s.loop==1?"true":(s.loop==0?"false":"unknown")));
+    return 0;
+}
+
+/* muat video (opsional dari detik tertentu) lalu play */
+static int load_at(int fd, const char *id, double pos){
+    char suffix[64]; suffix[0]=0;
+    if(pos>1.0) snprintf(suffix,sizeof(suffix),",startSeconds:%.1f", pos);
+    char expr[768];
+    snprintf(expr,sizeof(expr),
+        "(function(){try{var g=window._yttv&&window._yttv.Gn;if(!g||!g.loadVideoById) return JSON.stringify({ok:false,err:'no player'});"
+        "g.loadVideoById({videoId:'%s'%s}); if(g.playVideo) g.playVideo(); return JSON.stringify({ok:true});"
+        "}catch(e){return JSON.stringify({ok:false,err:String(e).slice(0,120)});}})()", id, suffix);
+    char *r=eval_value(fd,expr,4000);
+    if(!r) return -1;
+    int ok=(strstr(r,"\"ok\":false")==NULL);
+    free(r);
+    return ok?0:-1;
+}
+
+static volatile sig_atomic_t g_stop=0;
+static void on_term(int sig){ (void)sig; g_stop=1; }
+static void sleep_poll(int interval_s){
+    for(int i=0;i<interval_s*2 && !g_stop;i++) sleep_ms(500);
+}
+
+/* pengawal otomatis. Halaman YouTube TV kadang reload sendiri (kembali ke
+   beranda) sehingga video + loop hilang tanpa disentuh. watch memantau ringan
+   (1 roundtrip CDP per interval) lalu:
+   - webview hidden (minimize)      -> wake + ensure halaman
+   - video hilang / dur=0           -> muat ulang video terakhir di posisi terakhir
+   - loop tersimpan on tapi player off -> pasang ulang loop
+   - audio-only (laju frame <10fps) -> kill+launch (recover_foreground)
+   - macet (tidak maju) saat playing -> muat ulang
+   Pause dari user dianggap sengaja: tidak dilawan. */
+static int cmd_watch(int *fdp, int *portp, int interval_s){
+    if(interval_s<2) interval_s=5;
+    if(interval_s>3600) interval_s=3600;
+    struct sigaction sa; memset(&sa,0,sizeof(sa));
+    sa.sa_handler=on_term;
+    sigaction(SIGINT,&sa,NULL); sigaction(SIGTERM,&sa,NULL);
+
+    int fd=*fdp;
+    char lastid[64]={0};
+    if(read_small_file(LAST_VID_PATH,lastid,sizeof(lastid)) && !looks_like_video_id(lastid)) lastid[0]=0;
+    double lastpos=saved_pos();
+    double prev_t=-1; long prev_f=-1;
+    int lowfps=0, stalled=0, polls=0, repairs=0;
+
+    pstate s; memset(&s,0,sizeof(s));
+    if(fd>=0 && read_state(fd,&s)==0){
+        if(looks_like_video_id(s.vid)) strncpy(lastid,s.vid,sizeof(lastid)-1);
+        if(s.dur>1.0 && s.t>0.5) lastpos=s.t;
+    }
+    fprintf(stderr,"[watch] mulai (interval %ds, video terakhir %s @ %.1f)\n",
+        interval_s, lastid[0]?lastid:"-", lastpos);
+
+    while(!g_stop){
+        pstate st; memset(&st,0,sizeof(st));
+        int r=(fd>=0)?read_state(fd,&st):-1;
+        if(r<0){
+            if(fd>=0){ close(fd); fd=-1; }
+            fprintf(stderr,"[watch] koneksi CDP putus, sambung ulang...\n");
+            int nfd=connect_cdp(1);
+            if(nfd>=0 && ensure_youtube_page(&nfd)==0){
+                fd=nfd; int p=get_port(); if(portp) *portp=p;
+                fprintf(stderr,"[watch] tersambung lagi (port %d)\n", p);
+            } else {
+                if(nfd>=0) close(nfd);
+                fprintf(stderr,"[watch] gagal menyambung, coba lagi nanti\n");
+            }
+            prev_t=-1; prev_f=-1; lowfps=0; stalled=0;
+            sleep_poll(interval_s);
+            continue;
+        }
+
+        int skip_prev=0;
+        if(!strcmp(st.vis,"hidden")){
+            fprintf(stderr,"[watch] webview hidden (minimize) -> wake\n");
+            if(wake_screen(&fd,portp)==0) ensure_youtube_page(&fd);
+            skip_prev=1; repairs++;
+        } else if(looks_like_video_id(st.vid) && st.dur>1.0){
+            strncpy(lastid,st.vid,sizeof(lastid)-1);
+            if(st.paused==0 && st.t>0.5){
+                lastpos=st.t;
+                if(lastpos-saved_pos()>5.0 || saved_pos()-lastpos>5.0){
+                    char pb[32]; snprintf(pb,sizeof(pb),"%.1f",lastpos); write_small_file(LAST_POS_PATH,pb);
+                }
+            }
+            if(st.paused==0){
+                if(prev_t>=0 && prev_f>=0 && st.frames>=0 && st.t>prev_t+0.3){
+                    double rate=((double)(st.frames-prev_f))/(st.t-prev_t);
+                    if(rate<10.0) lowfps++; else lowfps=0;
+                } else lowfps=0;
+
+                if(lowfps>=2){
+                    fprintf(stderr,"[watch] audio-only (laju frame <10fps) -> front\n");
+                    if(recover_foreground(&fd,portp,lastid,lastpos)==0) repairs++;
+                    lowfps=0; skip_prev=1;
+                } else if(prev_t>=0 && st.rs>=2 && st.t>1.0 && st.t-prev_t<0.05){
+                    if(++stalled>=3){
+                        fprintf(stderr,"[watch] macet (t tidak maju) -> muat ulang @ %.1f\n", lastpos);
+                        load_at(fd,lastid,lastpos);
+                        stalled=0; skip_prev=1; repairs++;
+                    }
+                } else stalled=0;
+            } else stalled=0;
+
+            if(saved_loop()==1 && st.loop!=1){
+                if(apply_loop(fd,1)==0) fprintf(stderr,"[watch] loop dipasang ulang\n");
+            }
+        } else {
+            if(!looks_like_video_id(lastid)){
+                if(read_small_file(LAST_VID_PATH,lastid,sizeof(lastid)) && !looks_like_video_id(lastid)) lastid[0]=0;
+            }
+            if(looks_like_video_id(lastid)){
+                fprintf(stderr,"[watch] video hilang (halaman reset ke beranda) -> muat ulang %s @ %.1f\n", lastid, lastpos);
+                if(load_at(fd,lastid,lastpos)!=0){
+                    fprintf(stderr,"[watch] muat ulang gagal, coba front...\n");
+                    recover_foreground(&fd,portp,lastid,lastpos);
+                } else {
+                    if(try_confirm_play(fd)) sleep_ms(300);
+                    if(picker_visible_cdp(fd)){ try_select_profile(fd); sleep_ms(500); }
+                }
+                if(saved_loop()==1) apply_loop(fd,1);
+                skip_prev=1; repairs++;
+            }
+        }
+
+        if(!skip_prev){ prev_t=st.t; prev_f=st.frames; }
+        polls++;
+        if((polls%24)==0){
+            fprintf(stderr,"[watch] ok vid=%s t=%.1f/%.1f paused=%s loop=%s (perbaikan=%d)\n",
+                st.vid, st.t, st.dur, (st.paused==1?"true":(st.paused==0?"false":"?")),
+                (st.loop==1?"true":(st.loop==0?"false":"?")), repairs);
+        }
+        sleep_poll(interval_s);
+    }
+    fprintf(stderr,"[watch] berhenti (perbaikan=%d)\n", repairs);
+    if(fd>=0){ close(fd); fd=-1; }
+    *fdp=fd;
     return 0;
 }
 
@@ -1679,7 +1822,8 @@ int main(int argc, char **argv){
            !strcmp(argv[1],"mute")||!strcmp(argv[1],"repeat")||!strcmp(argv[1],"loop")||
            !strcmp(argv[1],"seek")||!strcmp(argv[1],"back")||!strcmp(argv[1],"rewind")||
            !strcmp(argv[1],"fwd")||!strcmp(argv[1],"forward")||!strcmp(argv[1],"ff")||
-           !strcmp(argv[1],"ensure")||!strcmp(argv[1],"wake")||!strcmp(argv[1],"front")){
+           !strcmp(argv[1],"ensure")||!strcmp(argv[1],"wake")||!strcmp(argv[1],"front")||
+           !strcmp(argv[1],"watch")){
             cmd=argv[1]; argi=2;
             if(!strcmp(cmd,"wake")) cmd="ensure";
         } else {
@@ -1701,7 +1845,7 @@ int main(int argc, char **argv){
     if(!strcmp(cmd,"mute")) return cmd_mute(argc, argv, argi);
 
     /* flag play: -r/--repeat/--loop */
-    if(!strcmp(cmd,"play")){
+    if(!strcmp(cmd,"play")||!strcmp(cmd,"watch")){
         int w=argi;
         for(int i=argi;i<argc;i++){
             if(!strcmp(argv[i],"-r")||!strcmp(argv[i],"--repeat")||!strcmp(argv[i],"--loop")){
@@ -1713,14 +1857,14 @@ int main(int argc, char **argv){
         argc=w;
     }
 
-    int auto_launch = (!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"resume")||!strcmp(cmd,"front"));
+    int auto_launch = (!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"resume")||!strcmp(cmd,"front")||!strcmp(cmd,"watch"));
     int fd=connect_cdp(auto_launch);
     if(fd<0) return 1;
     int port = get_port();
     TMARK("main:get_port");
 
     /* minimize = webview hidden: bangunkan dulu untuk perintah yang butuh playback */
-    if(!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"resume")){
+    if(!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"resume")||!strcmp(cmd,"watch")){
         if(wake_screen(&fd,&port)!=0){
             fprintf(stderr,"error: gagal membangunkan webview (minimize?)\n");
             close(fd); return 1;
@@ -1728,7 +1872,7 @@ int main(int argc, char **argv){
     }
 
     /* play/ensure: pastikan modul YouTube aktif (bisa klik kartu TizenTube) */
-    if(!strcmp(cmd,"play")||!strcmp(cmd,"ensure")){
+    if(!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"watch")){
         if(ensure_youtube_page(&fd)!=0){
             fprintf(stderr,"error: gagal memastikan halaman YouTube aktif\n");
             close(fd); return 1;
@@ -1742,6 +1886,9 @@ int main(int argc, char **argv){
         rc=cmd_ensure(&fd);
     } else if(!strcmp(cmd,"front")){
         rc=cmd_front(&fd,&port);
+    } else if(!strcmp(cmd,"watch")){
+        int iv = (argi<argc) ? atoi(argv[argi]) : 5;
+        rc=cmd_watch(&fd,&port,iv);
     } else if(!strcmp(cmd,"pause")){
         rc=cmd_simple(fd,"(function(){var g=window._yttv&&window._yttv.Gn; if(g&&g.pauseVideo){g.pauseVideo();return 'paused';} return 'no';})()","pause");
     } else if(!strcmp(cmd,"resume")){
