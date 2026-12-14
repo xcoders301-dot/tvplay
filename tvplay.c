@@ -1969,35 +1969,56 @@ static int kb_clear(int fd, char *map, size_t cap){
     return 0;
 }
 
+/* cek apakah kotak sudah berisi awalan sepanjang k karakter */
+static int kb_prefix_ok(int fd, const char *want, int k){
+    char *got=searchbox_text(fd);
+    int ok = got && strncmp(got,want,(size_t)k)==0;
+    free(got);
+    return ok;
+}
+
 /* ketik query lewat tombol keyboard layar; 0 = kotak berisi teks yang diharapkan */
 static int kb_type(int fd, const char *q, int fast){
     char map[6144], want[512];
     expect_text(q,want,sizeof(want));
+    int wl=(int)strlen(want);
     if(kb_fetch(fd,map,sizeof(map))!=0) return -1;
     if(!kb_has(map,"TELUSURI")) return -1;
     kb_clear(fd,map,sizeof(map));
-    for(const char *p=q;*p;p++){
+    int k=0;
+    for(const char *p=q;*p && k<wl;p++){
         unsigned char c=(unsigned char)*p;
         char label[16]={0};
-        int switched=0;
-        if(c==' '){ snprintf(label,sizeof(label),"SPASI"); }
-        else if(isalpha(c)){ label[0]=(char)toupper(c); }
-        else if(isdigit(c)){
-            label[0]=(char)c;
-            if(!kb_has(map,label)){
-                if(kb_tap_mode(fd,map,"&123",fast)!=0) return -1;
-                sleep_ms(220);
-                if(kb_fetch(fd,map,sizeof(map))!=0) return -1;
-                switched=1;
-            }
-        } else continue;
-        if(kb_tap_mode(fd,map,label,fast)!=0) return -1;
-        sleep_ms(fast?35:70);
+        int digit=0, switched=0;
+        if(c==' ') snprintf(label,sizeof(label),"SPASI");
+        else if(isalpha(c)) label[0]=(char)toupper(c);
+        else if(isdigit(c)){ label[0]=(char)c; digit=1; }
+        else continue;
+        if(digit && !kb_has(map,label)){
+            if(kb_tap_mode(fd,map,"&123",fast)!=0) return -1;
+            sleep_ms(300);
+            if(kb_fetch(fd,map,sizeof(map))!=0) return -1;
+            switched=1;
+        }
+        int done=0;
+        for(int attempt=0;attempt<3 && !done;attempt++){
+            if(kb_tap_mode(fd,map,label,attempt==0?fast:0)!=0) return -1;
+            sleep_ms(attempt==0?(fast?45:85):130);
+            done = kb_prefix_ok(fd,want,k+1);
+        }
+        if(!done){
+            char *got=searchbox_text(fd);
+            fprintf(stderr,"[tvplay] pencarian: ketukan '%s' tidak masuk (kotak '%s')\n",
+                    label, got?got:"(null)");
+            free(got);
+            return -1;
+        }
+        k++;
         if(switched){
             kb_fetch(fd,map,sizeof(map));
             int x=0,y=0;
-            if(kb_lookup(map,"ABC",1,&x,&y)==0 || kb_lookup(map,"abc",1,&x,&y)==0){
-                cdp_tap(fd,x,y); sleep_ms(180);
+            if(kb_lookup(map,"ABC",1,&x,&y)==0||kb_lookup(map,"abc",1,&x,&y)==0){
+                cdp_tap(fd,x,y); sleep_ms(220);
                 kb_fetch(fd,map,sizeof(map));
             }
         }
