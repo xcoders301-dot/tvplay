@@ -2202,10 +2202,19 @@ static int open_watch_search(int fd, const char *id, const char *query){
     if(urlid){ free(urlid); return -1; }
 
     pstate s; memset(&s,0,sizeof(s));
-    if(read_state(fd,&s)!=0) return -1;
-    if(watch_visible(&s)) return -1;
+    if(read_state(fd,&s)!=0){
+        if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] pencarian: read_state gagal\n");
+        return -1;
+    }
+    if(watch_visible(&s)){
+        if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] pencarian: masih di watch (hash=%s wt=%d)\n", s.hash, s.wt);
+        return -1;
+    }
 
-    if(ensure_search_open(fd)!=0) return -1;
+    if(ensure_search_open(fd)!=0){
+        if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] pencarian: kotak telusur tidak siap\n");
+        return -1;
+    }
 
     int x=0,y=0;
     if(kb_type_scan(fd,query,id,45)==0){
