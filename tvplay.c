@@ -902,6 +902,15 @@ static void cdp_tap(int fd, int x, int y){
     r=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(r) free(r);
 }
 
+/* ketuk cepat (tanpa mouseMoved): cukup press+release di koordinat */
+static void cdp_tap_fast(int fd, int x, int y){
+    char p[256];
+    snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":1,\"buttons\":1,\"type\":\"mousePressed\"}",x,y);
+    char *r=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(r) free(r);
+    snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":0,\"buttons\":0,\"type\":\"mouseReleased\"}",x,y);
+    r=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(r) free(r);
+}
+
 static int wait_for_player_api(int fd, int timeout_ms){
     int tries = timeout_ms / 500; if(tries < 1) tries = 1;
     for(int i=0;i<tries;i++){
@@ -1843,7 +1852,7 @@ static int open_watch_native(int fd, const char *id, double pos, int quick){
     int x=0,y=0;
     /* quick: beranda sudah ter-render (baru kembali dari halaman watch) -> tile
        sudah ada sejak awal, tidak perlu menunggu feed lambat (cold start). */
-    if(find_target_tile(fd,id,quick?6:18,250,&x,&y)!=0) return -2;
+    if(find_target_tile(fd,id,quick?6:4,quick?200:150,&x,&y)!=0) return -2;
 
     fprintf(stderr,"[tvplay] klik kartu video target (%d,%d) -> navigasi watch tanpa reload\n", x, y);
     cdp_tap(fd,x,y);
@@ -1939,11 +1948,14 @@ static void expect_text(const char *q, char *out, size_t cap){
     memmove(out,b,(size_t)(e-b)); out[e-b]=0;
 }
 
-static int kb_tap(int fd, char *map, size_t cap, const char *label){
+static int kb_tap_mode(int fd, char *map, const char *label, int fast){
     int x=0,y=0;
     if(kb_lookup(map,label,0,&x,&y)!=0) return -1;
-    cdp_tap(fd,x,y);
+    if(fast) cdp_tap_fast(fd,x,y); else cdp_tap(fd,x,y);
     return 0;
+}
+static int kb_tap(int fd, char *map, size_t cap, const char *label){
+    return kb_tap_mode(fd,map,label,0);
 }
 
 static int kb_clear(int fd, char *map, size_t cap){
@@ -1958,7 +1970,7 @@ static int kb_clear(int fd, char *map, size_t cap){
 }
 
 /* ketik query lewat tombol keyboard layar; 0 = kotak berisi teks yang diharapkan */
-static int kb_type(int fd, const char *q){
+static int kb_type(int fd, const char *q, int fast){
     char map[6144], want[512];
     expect_text(q,want,sizeof(want));
     if(kb_fetch(fd,map,sizeof(map))!=0) return -1;
@@ -1973,14 +1985,14 @@ static int kb_type(int fd, const char *q){
         else if(isdigit(c)){
             label[0]=(char)c;
             if(!kb_has(map,label)){
-                if(kb_tap(fd,map,sizeof(map),"&123")!=0) return -1;
+                if(kb_tap_mode(fd,map,"&123",fast)!=0) return -1;
                 sleep_ms(220);
                 if(kb_fetch(fd,map,sizeof(map))!=0) return -1;
                 switched=1;
             }
         } else continue;
-        if(kb_tap(fd,map,sizeof(map),label)!=0) return -1;
-        sleep_ms(70);
+        if(kb_tap_mode(fd,map,label,fast)!=0) return -1;
+        sleep_ms(fast?35:70);
         if(switched){
             kb_fetch(fd,map,sizeof(map));
             int x=0,y=0;
@@ -2015,19 +2027,19 @@ static int open_watch_search(int fd, const char *id, const char *query){
         cdp_tap(fd,bx,by);
         int seen=0;
         char map[6144];
-        for(int i=0;i<16;i++){
-            sleep_ms(250);
+        for(int i=0;i<20;i++){
+            sleep_ms(120);
             if(kb_fetch(fd,map,sizeof(map))==0 && kb_has(map,"TELUSURI")){ seen=1; break; }
         }
         if(!seen) return -1;
     }
-    if(kb_type(fd,query)!=0){
-        /* satu percobaan lagi dengan jeda lebih longgar */
+    if(kb_type(fd,query,1)!=0){
+        /* satu percobaan lagi dengan ketukan penuh + jeda lebih longgar */
         char map[6144];
         if(kb_fetch(fd,map,sizeof(map))!=0) return -1;
         kb_clear(fd,map,sizeof(map));
         sleep_ms(200);
-        if(kb_type(fd,query)!=0) return -1;
+        if(kb_type(fd,query,0)!=0) return -1;
     }
     char map[6144];
     if(kb_fetch(fd,map,sizeof(map))!=0) return -1;
