@@ -121,4 +121,4 @@ paused=false loop=true`.
 
 ## Riwayat
 
-Lihat [`CHANGELOG.md`](CHANGELOG.md). Rilis saat ini: **v1.0.7** (`next/prev` klik tombol transport native UI; scroll 1x bila tombol belum terlihat; mode senyap `-q`).
+Lihat [`CHANGELOG.md`](CHANGELOG.md). Rilis saat ini: **v1.0.8** (`next` klik tombol transport native UI; scroll 1x bila tombol belum terlihat; `prev` dihapus; mode senyap `-q`).

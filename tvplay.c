@@ -1477,7 +1477,6 @@ static void usage(void){
         "  (-q / --quiet bisa dipakai di perintah mana pun untuk output senyap)\n"
         "  tvplay status                Status player (vid/t/dur/paused/loop/vis/rs/title), 1 roundtrip\n"
         "  tvplay next                  Video berikutnya (repeat off sementara, lalu on lagi)\n"
-        "  tvplay prev                  Video sebelumnya (repeat off sementara, lalu on lagi)\n"
         "  tvplay pause                 Pause\n"
         "  tvplay resume                Resume + wake screen + loop tersimpan\n"
         "  tvplay stop                  Stop\n"
@@ -2970,13 +2969,13 @@ static int cmd_simple(int fd, const char *js, const char *label){
     printf("%s\n", res); free(res); return 0;
 }
 
-/* next/prev: pakai UI tombol transport native YouTube TV (l< ll >l), bukan videoId/API.
-   Deteksi tombol [aria-label="Next"/"Previous"]; kalau belum muncul, scroll kebawah 1x
-   untuk memunculkan kontrol lalu klik tombol sesuai perintah. */
-static int cmd_nextprev(int fd, int is_next){
+/* next: pakai UI tombol transport native YouTube TV (>|), bukan videoId/API.
+   Deteksi tombol [aria-label="Next"]; kalau belum ada, scroll kebawah 1x
+   untuk memunculkan kontrol lalu klik. (prev dihapus: perilaku native tidak konsisten) */
+static int cmd_next(int fd){
     int prev_loop = saved_loop();
     if(prev_loop < 0) prev_loop = 1;
-    const char *label = is_next ? "Next" : "Previous";
+    const char *label = "Next";
     TLOGF("[tvplay] %s via UI button\n", label);
 
     pstate before; memset(&before,0,sizeof(before));
@@ -3022,70 +3021,27 @@ static int cmd_nextprev(int fd, int is_next){
             "{\"type\":\"keyUp\",\"key\":\"ArrowDown\",\"code\":\"ArrowDown\",\"windowsVirtualKeyCode\":40,\"nativeVirtualKeyCode\":40}",3000);
         if(ku) free(ku);
         sleep_ms(500);
-    }
-
-    if(found){
-        int max_clicks = is_next ? 1 : 2; /* prev: 1x = restart video, 2x = ke video sebelumnya */
-        for(int ci=0; ci<max_clicks && !clicked; ci++){
-            /* kalau klik ke-2 (prev), pastikan kontrol masih terlihat */
-            if(ci>0){
-                char *kd=cdp_call(fd,"Input.dispatchKeyEvent",
-                    "{\"type\":\"keyDown\",\"key\":\"ArrowDown\",\"code\":\"ArrowDown\",\"windowsVirtualKeyCode\":40,\"nativeVirtualKeyCode\":40}",3000);
-                if(kd) free(kd);
-                char *ku=cdp_call(fd,"Input.dispatchKeyEvent",
-                    "{\"type\":\"keyUp\",\"key\":\"ArrowDown\",\"code\":\"ArrowDown\",\"windowsVirtualKeyCode\":40,\"nativeVirtualKeyCode\":40}",3000);
-                if(ku) free(ku);
-                sleep_ms(400);
+        /* baca posisi terbaru lalu klik */
+        char *r3=eval_value(fd,expr,4000);
+        int x=0,y=0;
+        if(r3){
+            if(strstr(r3,"\"ok\":true")){
+                const char *px=strstr(r3,"\"x\":"); const char *py=strstr(r3,"\"y\":");
+                if(px) x=atoi(px+4);
+                if(py) y=atoi(py+4);
             }
-            /* baca posisi terbaru lalu tekan tombol sesuai perintah */
-            char *r3=eval_value(fd,expr,4000);
-            int x=0,y=0;
-            if(r3){
-                if(strstr(r3,"\"ok\":true")){
-                    const char *px=strstr(r3,"\"x\":"); const char *py=strstr(r3,"\"y\":");
-                    if(px) x=atoi(px+4);
-                    if(py) y=atoi(py+4);
-                }
-                free(r3);
-            }
-            if(x>0 && y>0){
-                char p[256];
-                snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":1,\"buttons\":0,\"type\":\"mouseMoved\"}",x,y);
-                char *mr=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(mr) free(mr);
-                snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":1,\"buttons\":1,\"type\":\"mousePressed\"}",x,y);
-                mr=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(mr) free(mr);
-                snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":0,\"buttons\":0,\"type\":\"mouseReleased\"}",x,y);
-                mr=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(mr) free(mr);
-                printf("{\"ok\":true,\"via\":\"transport_button\",\"label\":\"%s\",\"x\":%d,\"y\":%d,\"click\":%d}\n", label, x, y, ci+1);
-
-                /* tunggu efek klik */
-                int changed=0; int restarted=0;
-                for(int i=0;i<12;i++){
-                    sleep_ms(350);
-                    pstate s; memset(&s,0,sizeof(s));
-                    if(read_state(fd,&s)==0){
-                        if(before.vid[0] && s.vid[0] && strcmp(s.vid,before.vid)!=0) changed=1;
-                        if(!changed && before.vid[0] && s.vid[0] && strcmp(s.vid,before.vid)==0 && s.t < 3.0) restarted=1;
-                        if(changed && s.dur>1.0) break;
-                        if(!is_next && restarted && ci==0) break; /* prev klik-1 hanya restart -> lanjut klik-2 */
-                    }
-                }
-                pstate s; memset(&s,0,sizeof(s));
-                if(read_state(fd,&s)==0){
-                    if(before.vid[0] && s.vid[0] && strcmp(s.vid,before.vid)!=0) changed=1;
-                    if(!changed && before.vid[0] && s.vid[0] && strcmp(s.vid,before.vid)==0 && s.t < 3.0) restarted=1;
-                }
-                if(is_next){
-                    clicked=1; /* next cukup 1x */
-                } else {
-                    /* prev: sukses kalau video berganti; kalau hanya restart, lakukan klik ke-2 */
-                    if(changed){ clicked=1; }
-                    else if(ci+1 >= max_clicks){ clicked=1; } /* sudah coba maksimal */
-                    /* else loop lanjut klik ke-2 */
-                }
-            } else {
-                break;
-            }
+            free(r3);
+        }
+        if(x>0 && y>0){
+            char p[256];
+            snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":1,\"buttons\":0,\"type\":\"mouseMoved\"}",x,y);
+            char *mr=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(mr) free(mr);
+            snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":1,\"buttons\":1,\"type\":\"mousePressed\"}",x,y);
+            mr=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(mr) free(mr);
+            snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":0,\"buttons\":0,\"type\":\"mouseReleased\"}",x,y);
+            mr=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(mr) free(mr);
+            clicked=1;
+            printf("{\"ok\":true,\"via\":\"transport_button\",\"label\":\"%s\",\"x\":%d,\"y\":%d}\n", label, x, y);
         }
     }
 
@@ -3095,6 +3051,14 @@ static int cmd_nextprev(int fd, int is_next){
         return 1;
     }
 
+    /* tunggu transisi video */
+    for(int i=0;i<15;i++){
+        sleep_ms(400);
+        pstate s; memset(&s,0,sizeof(s));
+        if(read_state(fd,&s)==0){
+            if(before.vid[0] && s.vid[0] && strcmp(s.vid,before.vid)!=0 && s.dur>1.0) break;
+        }
+    }
     pstate s; memset(&s,0,sizeof(s));
     if(read_state(fd,&s)==0)
         printf("vid=%s t=%.1f dur=%.1f paused=%s title=%s\n", s.vid, s.t, s.dur,
@@ -3237,7 +3201,7 @@ static int cmd_needs_cdp(const char *cmd){
            !strcmp(cmd,"loop")||!strcmp(cmd,"seek")||!strcmp(cmd,"pause")||
            !strcmp(cmd,"stop")||!strcmp(cmd,"back")||!strcmp(cmd,"rewind")||
            !strcmp(cmd,"fwd")||!strcmp(cmd,"forward")||!strcmp(cmd,"ff")||
-           !strcmp(cmd,"next")||!strcmp(cmd,"prev")||!strcmp(cmd,"previous");
+           !strcmp(cmd,"next");
 }
 
 /* Single-instance lock: kalau sudah ada proses tvplay lain, langsung keluar. */
@@ -3279,10 +3243,9 @@ int main(int argc, char **argv){
            !strcmp(argv[1],"seek")||!strcmp(argv[1],"back")||!strcmp(argv[1],"rewind")||
            !strcmp(argv[1],"fwd")||!strcmp(argv[1],"forward")||!strcmp(argv[1],"ff")||
            !strcmp(argv[1],"ensure")||!strcmp(argv[1],"wake")||!strcmp(argv[1],"front")||
-           !strcmp(argv[1],"watch")||!strcmp(argv[1],"next")||!strcmp(argv[1],"prev")||!strcmp(argv[1],"previous")){
+           !strcmp(argv[1],"watch")||!strcmp(argv[1],"next")){
             cmd=argv[1]; argi=2;
             if(!strcmp(cmd,"wake")) cmd="ensure";
-            if(!strcmp(cmd,"previous")) cmd="prev";
         } else {
             /* treat all args as query */
             cmd="play"; argi=1;
@@ -3346,7 +3309,7 @@ int main(int argc, char **argv){
         }
     }
 
-    int auto_launch = (!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"resume")||!strcmp(cmd,"front")||!strcmp(cmd,"watch")||!strcmp(cmd,"next")||!strcmp(cmd,"prev"));
+    int auto_launch = (!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"resume")||!strcmp(cmd,"front")||!strcmp(cmd,"watch")||!strcmp(cmd,"next"));
     if(fd<0) fd=connect_cdp(auto_launch);
     if(fd<0){ if(!strcmp(cmd,"watch")) watch_pid_clear(getpid()); return 1; }
     if(port<=0) port=get_port();
@@ -3388,9 +3351,7 @@ int main(int argc, char **argv){
     } else if(!strcmp(cmd,"stop")){
         rc=cmd_simple(fd,"(function(){var g=window._yttv&&window._yttv.Gn; if(g&&g.stopVideo){g.stopVideo();return 'stopped';} return 'no';})()","stop");
     } else if(!strcmp(cmd,"next")){
-        rc=cmd_nextprev(fd, 1);
-    } else if(!strcmp(cmd,"prev")){
-        rc=cmd_nextprev(fd, 0);
+        rc=cmd_next(fd);
     } else if(!strcmp(cmd,"repeat")||!strcmp(cmd,"loop")){
         rc=cmd_repeat(fd, argc, argv, argi);
     } else if(!strcmp(cmd,"seek")){

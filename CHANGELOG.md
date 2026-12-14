@@ -1,9 +1,10 @@
 # Changelog
 
-## v1.0.7 — 2026-12-15
+## v1.0.8 — 2026-12-15
 
-- `next`/`prev` pakai UI tombol transport native YouTube TV (`aria-label="Next"/"Previous"`) via klik CDP, bukan API `nextVideo()`/videoId watch-next (lebih sesuai tombol `>|`/`|<` asli).
-- Jika tombol belum terlihat, scroll ke bawah 1x lalu coba lagi; tanpa fallback API/acak.
+- `next` pakai UI tombol transport native YouTube TV (`aria-label="Next"`) via klik CDP, bukan API `nextVideo()`/videoId watch-next.
+- Jika tombol belum ada, scroll kebawah 1x untuk memunculkan kontrol lalu klik.
+- `prev` dihapus (perilaku Previous di YouTube TV tidak konsisten: sering hanya restart).
 
 ## v1.0.6 — 2026-12-15
 
