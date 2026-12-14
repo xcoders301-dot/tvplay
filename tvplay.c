@@ -1233,23 +1233,18 @@ static void send_back_key(int fd){
     r=cdp_call(fd,"Input.dispatchKeyEvent",up,3000); if(r) free(r);
 }
 
-static int at_home(int fd){
-    pstate s; memset(&s,0,sizeof(s));
-    if(read_state(fd,&s)<0) return 0;
-    if(watch_visible(&s)) return 0;
-    return (s.hash[0]==0 || strcmp(s.hash,"#/")==0);
-}
-
-/* Kembali ke beranda lewat BACK (maks 3x, berhenti begitu sampai). */
-static int go_home(int fd){
-    /* BACK sekali, lalu tunggu transisi (animasi beranda ~1 s). Jangan mengirim
-       BACK berkali-kali: BACK di luar halaman watch bisa menutup app YouTube. */
+/* Tinggalkan halaman watch (BACK sekali), tanpa mensyaratkan sampai beranda:
+   route apa pun yang bukan watch bisa dipakai (beranda atau halaman pencarian
+   sudah punya kotak Telusuri). BACK berulang berisiko menutup app. */
+static int leave_watch(int fd){
     for(int i=0;i<2;i++){
+        pstate s; memset(&s,0,sizeof(s));
+        if(read_state(fd,&s)==0 && !on_watch(&s)) return 0;
         send_back_key(fd);
-        for(int j=0;j<30;j++){
+        for(int j=0;j<12;j++){
             sleep_ms(100);
-            pstate s; memset(&s,0,sizeof(s));
-            if(read_state(fd,&s)==0 && (s.hash[0]==0 || strcmp(s.hash,"#/")==0)) return 0;
+            memset(&s,0,sizeof(s));
+            if(read_state(fd,&s)==0 && !on_watch(&s)) return 0;
         }
     }
     return -1;
@@ -1284,7 +1279,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
     if(read_state(fd,&s0)==0 && on_watch(&s0) && strcmp(s0.vid,id)!=0){
         fprintf(stderr,"[tvplay] halaman watch memutar video lain (%s) -> judul/metadata tidak sinkron, ulang navigasi dari beranda\n", s0.vid);
         from_watch=1;
-        if(go_home(fd)==0) fprintf(stderr,"[tvplay] beranda tercapai\n");
+        if(leave_watch(fd)==0) fprintf(stderr,"[tvplay] keluar dari halaman watch (tidak perlu splash)\n");
     }
 
     /* route-first: kalau belum benar-benar di halaman watch, buka via navigasi
