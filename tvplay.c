@@ -11,9 +11,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/file.h>
 #include <sys/select.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -26,6 +28,7 @@ static const char *LAST_VID_PATH = "/root/tv/data/last_vid";
 static const char *LOOP_PATH = "/root/tv/data/loop";
 static const char *LAST_POS_PATH = "/root/tv/data/last_pos";
 static const char *WATCH_PID_PATH = "/root/tv/data/watch.pid";
+static const char *INSTANCE_LOCK_PATH = "/root/tv/data/tvplay.lock";
 static int SCAN_LO = 30000;
 static int SCAN_HI = 50000;
 static int SCAN_BATCH = 2048;
@@ -3140,6 +3143,19 @@ static int cmd_needs_cdp(const char *cmd){
            !strcmp(cmd,"next")||!strcmp(cmd,"prev")||!strcmp(cmd,"previous");
 }
 
+/* Single-instance lock: kalau sudah ada proses tvplay lain, langsung keluar. */
+static void acquire_instance_lock(void){
+    int lfd=open(INSTANCE_LOCK_PATH, O_RDWR|O_CREAT, 0600);
+    if(lfd<0) die2("lock open", strerror(errno));
+    if(flock(lfd, LOCK_EX|LOCK_NB)!=0){
+        if(errno==EWOULDBLOCK||errno==EAGAIN) _exit(0);
+        die2("lock", strerror(errno));
+    }
+    /* simpan PID untuk diagnosa; fd sengaja dibiarkan terbuka sampai proses exit */
+    char pb[32]; int n=snprintf(pb,sizeof(pb),"%d\n",(int)getpid());
+    if(ftruncate(lfd,0)==0){ ssize_t _w=write(lfd,pb,(size_t)n); (void)_w; }
+}
+
 int main(int argc, char **argv){
     signal(SIGPIPE, SIG_IGN);
     const char *envh=getenv("TV_HOST"); if(envh&&*envh) TV_HOST=envh;
@@ -3153,6 +3169,8 @@ int main(int argc, char **argv){
     /* flag global -q/--quiet (boleh di mana saja) */
     { int w=1; for(int i=1;i<argc;i++){ if(!strcmp(argv[i],"-q")||!strcmp(argv[i],"--quiet")) g_quiet=1; else argv[w++]=argv[i]; } argc=w; }
     if(argc>=2 && (!strcmp(argv[1],"-h")||!strcmp(argv[1],"--help"))){ usage(); return 0; }
+    /* single-instance: jika sudah ada tvplay lain berjalan, langsung keluar */
+    acquire_instance_lock();
 
     /* decide command */
     const char *cmd="play";
