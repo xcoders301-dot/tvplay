@@ -470,7 +470,7 @@ static char *cdp_call(int fd, const char *method, const char *params_json, int t
         if(!r){ if(getenv("TVPLAY_TRACE")) fprintf(stderr,"[debug] recv null at i=%d\n",i); return NULL; }
         char needle[64]; snprintf(needle,sizeof(needle),"\"id\":%d",g_id);
         if(strstr(r,needle)) {
-            if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[debug] match %s\n", needle);
+            if(getenv("TVPLAY_TRACE")) fprintf(stderr,"[debug] match %s\n", needle);
             return r;
         }
         /* skip event */
@@ -990,6 +990,20 @@ static void cdp_tap(int fd, int x, int y){
 }
 
 /* ketuk cepat (tanpa mouseMoved): cukup press+release di koordinat */
+static void cdp_send_only(int fd, const char *method, const char *params_json){
+    char msg[512];
+    g_id++;
+    snprintf(msg,sizeof(msg),"{\"id\":%d,\"method\":\"%s\",\"params\":%s}", g_id, method, params_json?params_json:"{}");
+    ws_send_text(fd,msg);   /* balasan diabaikan: dibuang saat pembacaan berikutnya */
+}
+/* tap cepat: event mouse dikirim tanpa menunggu balasan (dipakai saat mengetik) */
+static void cdp_tap_send(int fd, int x, int y){
+    char p[256];
+    snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":1,\"buttons\":1,\"type\":\"mousePressed\"}",x,y);
+    cdp_send_only(fd,"Input.dispatchMouseEvent",p);
+    snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":0,\"buttons\":0,\"type\":\"mouseReleased\"}",x,y);
+    cdp_send_only(fd,"Input.dispatchMouseEvent",p);
+}
 static void cdp_tap_fast(int fd, int x, int y){
     char p[256];
     snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":1,\"buttons\":1,\"type\":\"mousePressed\"}",x,y);
@@ -2224,7 +2238,17 @@ static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
                     }
                     have_map=1;
                 }
-                if(kb_tap_mode(fd,map,label,attempt==0?1:0)!=0){
+                if(attempt==0){
+                    int kx=0,ky=0;
+                    if(kb_lookup(map,label,0,&kx,&ky)!=0){ have_map=0; continue; }
+                    g_tap_site=label;
+                    cdp_tap_send(fd,kx,ky);
+                    sleep_ms(delay_ms);
+                    done = kb_prefix_ok(fd,want,k+1);
+                    if(!done) have_map=0;
+                    continue;
+                }
+                if(kb_tap_mode(fd,map,label,0)!=0){
                     have_map=0;
                     if(ensure_search_open(fd)!=0) return -1;
                     continue;
@@ -2323,65 +2347,32 @@ static int ensure_home(int fd){
    tunggal. Hasil di luar layar diklik lewat JS (navigasi internal, tanpa
    reload halaman). */
 static int pick_result_any(int fd, int tries, int delay_ms, char *outid, size_t cap){
-    int saw=0;
+    if(outid && cap) outid[0]=0;
     for(int i=0;i<tries;i++){
         if(i) sleep_ms(delay_ms);
+        /* Kartu hasil YouTube TV TIDAK punya a[href] (terverifikasi), jadi
+           dipilih lewat koordinat: kartu paling atas, lalu paling kiri. */
         char *r=eval_value(fd,
-            "(function(){var ls=document.querySelectorAll('yt-lockup-view-model'),best=null,n=0,has=0;"
-            "for(var i=0;i<ls.length;i++){var e=ls[i],as=e.querySelectorAll('a[href]'),id='',href='';"
-            "for(var j=0;j<as.length;j++){var h=as[j].getAttribute('href')||'';"
-            "var m=h.match(/[?&]v=([A-Za-z0-9_-]{11})/);if(m){id=m[1];href=h;break;}}"
-            "if(!id)continue;n++;has=1;"
-            "var b=e.getBoundingClientRect();if(b.width<200||b.height<100)continue;"
-            "var cx=Math.round(b.left+b.width/2),cy=Math.round(b.top+b.height/2);"
-            "var sc=(href.indexOf('list=')>=0)?1:0;"
-            "var on=(cy>=120&&cy<=1050&&cx>=40&&cx<=1900);"
-            "if(on){var el=document.elementFromPoint(cx,cy);"
-            "if(!el||!(el===e||e.contains(el)||(el.contains&&el.contains(e))))on=false;}"
-            "if(on&&(!best||sc<best.sc||(sc===best.sc&&cy<best.cy)))best={x:cx,y:cy,id:id,sc:sc};}"
-            "if(best)return JSON.stringify({x:best.x,y:best.y,id:best.id});"
-            "return JSON.stringify({n:n,has:has});})()",2500);
-        if(!r){
-            if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] hasil: eval gagal (percobaan %d)\n", i+1);
-            continue;
-        }
+            "(function(){var ls=document.querySelectorAll('yt-lockup-view-model'),best=null,n=0;"
+            "for(var i=0;i<ls.length;i++){var e=ls[i],b=e.getBoundingClientRect();"
+            "if(b.width<300||b.height<180)continue;"
+            "var cx=Math.round(b.left+b.width/2);"
+            "var cy=Math.round(b.top+b.height*0.33);"
+            "if(cy<170||cy>1030||cx<40||cx>1880)continue;"
+            "var el=document.elementFromPoint(cx,cy);"
+            "if(!el||!(el===e||e.contains(el)))continue;"
+            "n++;"
+            "if(!best||cy<best.y-40||(Math.abs(cy-best.y)<=40&&cx<best.x))best={x:cx,y:cy};}"
+            "return best?JSON.stringify({x:best.x,y:best.y,n:n}):JSON.stringify({n:n});})()",2500);
+        if(!r) continue;
         const char *px=strstr(r,"\"x\":"); const char *py=strstr(r,"\"y\":");
-        char gid[16]={0};
-        const char *pi=strstr(r,"\"id\":\"");
-        if(pi){ const char *q=pi+6; int n=0; while(q[n] && q[n]!='"' && n<15){ gid[n]=q[n]; n++; } gid[n]=0; }
         int x=0,y=0;
         if(px&&py){ x=atoi(px+4); y=atoi(py+4); }
-        if(strstr(r,"\"has\":1")) saw=1;
         free(r);
         if(x>0&&y>0){
-            if(gid[0]) snprintf(outid,cap,"%s",gid);
-            fprintf(stderr,"[tvplay] klik hasil pencarian teratas (%s) di (%d,%d)\n", gid, x, y);
+            fprintf(stderr,"[tvplay] klik kartu hasil teratas di (%d,%d)\n", x, y);
             g_tap_site="hasil-teratas"; cdp_tap(fd,x,y);
-            snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",gid);
             return 0;
-        }
-    }
-    /* hasil terlihat tapi tidak ada yang bisa diketuk (di luar layar):
-       klik anchor video pertama lewat JS (navigasi internal) */
-    if(saw){
-        char *cr=eval_value(fd,
-            "(function(){var es=document.querySelectorAll('yt-lockup-view-model a[href]');"
-            "for(var i=0;i<es.length;i++){var h=es[i].getAttribute('href')||'';"
-            "var m=h.match(/[?&]v=([A-Za-z0-9_-]{11})/);if(!m)continue;"
-            "if(h.indexOf('list=')>=0)continue;"
-            "try{es[i].click();}catch(e){continue;}"
-            "return JSON.stringify({id:m[1]});}return '';})()",2500);
-        if(cr){
-            const char *pi=strstr(cr,"\"id\":\"");
-            char gid[16]={0};
-            if(pi){ const char *q=pi+6; int n=0; while(q[n]&&q[n]!='"'&&n<15){gid[n]=q[n];n++;} gid[n]=0; }
-            free(cr);
-            if(gid[0]){
-                snprintf(outid,cap,"%s",gid);
-                fprintf(stderr,"[tvplay] klik hasil teratas lewat JS (%s)\n", gid);
-                snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",gid);
-                return 1;
-            }
         }
     }
     return -1;
@@ -2429,8 +2420,11 @@ static int open_watch_search(int fd, const char *id, const char *query){
            submit, jadi tunggu sampai ~10 detik sebelum menyerah. */
         char gotid[16]={0};
         if(pick_result_any(fd,25,400,gotid,sizeof(gotid))>=0 && wait_watch_any(fd)==0){
-            if(gotid[0]) snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",gotid);
-            fprintf(stderr,"[tvplay] watch dibuka via hasil pencarian teratas (%s, tanpa reload)\n", gotid);
+            pstate st; memset(&st,0,sizeof(st));
+            if(read_state(fd,&st)==0 && on_watch(&st) && st.vid[0])
+                snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",st.vid);
+            fprintf(stderr,"[tvplay] watch dibuka via hasil pencarian teratas (%s, tanpa reload)\n",
+                    g_last_open_vid[0]?g_last_open_vid:"?");
             return 0;
         }
         /* pencarian bisa belum benar-benar dijalankan (belum ada hasil):
@@ -2444,8 +2438,11 @@ static int open_watch_search(int fd, const char *id, const char *query){
             }
         }
         if(pick_result_any(fd,15,400,gotid,sizeof(gotid))>=0 && wait_watch_any(fd)==0){
-            if(gotid[0]) snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",gotid);
-            fprintf(stderr,"[tvplay] watch dibuka via hasil pencarian teratas (%s, tanpa reload)\n", gotid);
+            pstate st; memset(&st,0,sizeof(st));
+            if(read_state(fd,&st)==0 && on_watch(&st) && st.vid[0])
+                snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",st.vid);
+            fprintf(stderr,"[tvplay] watch dibuka via hasil pencarian teratas (%s, tanpa reload)\n",
+                    g_last_open_vid[0]?g_last_open_vid:"?");
             return 0;
         }
         if(getenv("TVPLAY_DEBUG")){
