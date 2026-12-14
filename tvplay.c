@@ -2622,22 +2622,13 @@ static void send_arrow_key(int fd, const char *key, const char *code, int vk){
 
 static int pick_read_layout(int fd, int want, int *n, int *idx, int *tr, int *tc, int *fi, int *fr, int *fc, int *vis, int *tx, int *ty){
     *n=*idx=*tr=*tc=*fi=*fr=*fc=0; *vis=0; *tx=*ty=0;
-    char expr[3000];
+    char expr[3200];
     snprintf(expr,sizeof(expr),
         "(function(){var want=%d;"
         "var sel='yt-lockup-view-model,ytlr-shorts-lockup-view-model,shorts-lockup-view-model,ytm-shorts-lockup-view-model';"
         "var ls=document.querySelectorAll(sel);"
         "var items=[];var ae=document.activeElement;"
-        "function isShortEl(e){ var tn=(e.tagName||'').toLowerCase(); if(tn.indexOf('short')>=0 && tn.indexOf('shortcut')<0) return true;"
-        " var t=(e.innerText||''); if(/#shorts?\\b/i.test(t)) return true;"
-        " var hrefEl=e.querySelector('a[href]'); var href=hrefEl?(hrefEl.getAttribute('href')||''):''; if(href.indexOf('/shorts/')>=0) return true;"
-        " var ov=e.querySelectorAll('yt-thumbnail-overlay-badge-view-model,badge-shape,.badge-shape-wiz__text');"
-        " for(var j=0;j<ov.length;j++){ var bt=(ov[j].innerText||'').trim().toLowerCase(); if(bt==='shorts'||bt==='short') return true; }"
-        " var badges=e.querySelectorAll('yt-thumbnail-overlay-badge-view-model,badge-shape,span');"
-        " for(var j=0;j<badges.length && j<140;j++){ var bt=(badges[j].innerText||'').trim(); var m=bt.match(/^(\\d{1,2})\\.(\\d{2})$/); if(m){ var sec=parseInt(m[1],10)*60+parseInt(m[2],10); if(sec>0&&sec<=60) return true; } }"
-        " return false; }"
         "for(var i=0;i<ls.length;i++){var e=ls[i],b=e.getBoundingClientRect(); if(b.width<120||b.height<120)continue;"
-        "if(isShortEl(e)) continue;"
         "var cx=Math.round(b.left+b.width/2),cy=Math.round(b.top+b.height*0.33);"
         "var foc=(ae&&(e===ae||e.contains(ae)))?1:0;"
         "items.push({i:i,x:cx,y:cy,top:Math.round(b.top),left:Math.round(b.left),f:foc});}"
