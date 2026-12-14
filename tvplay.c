@@ -1987,8 +1987,12 @@ static void key_char(int fd, char c){
 
 /* cek apakah kotak sudah berisi awalan sepanjang k karakter */
 static int kb_prefix_ok(int fd, const char *want, int k){
+    char tmp[512];
+    int n = k<(int)sizeof(tmp)-1 ? k : (int)sizeof(tmp)-1;
+    memcpy(tmp,want,(size_t)n); tmp[n]=0;
+    while(n>0 && tmp[n-1]==' ') tmp[--n]=0;   /* spasi di ujung dibuang (kotak di-trim) */
     char *got=searchbox_text(fd);
-    int ok = got && strncmp(got,want,(size_t)k)==0;
+    int ok = got && !strcmp(got,tmp);
     free(got);
     return ok;
 }
@@ -2010,6 +2014,13 @@ static int kb_type(int fd, const char *q, int fast){
         else if(isalpha(c)) label[0]=(char)toupper(c);
         else if(isdigit(c)) digit=1;
         else continue;
+        if(c==' '){
+            if(kb_lookup(map,"SPASI",0,NULL,NULL)!=0) kb_fetch(fd,map,sizeof(map));
+            if(kb_tap_mode(fd,map,"SPASI",fast)!=0) return -1;
+            sleep_ms(fast?45:85);
+            k++;
+            continue;
+        }
         int done=0;
         for(int attempt=0;attempt<3 && !done;attempt++){
             if(digit) key_char(fd,(char)c);
