@@ -2982,17 +2982,13 @@ static int cmd_nextprev(int fd, int is_next){
     pstate before; memset(&before,0,sizeof(before));
     read_state(fd,&before);
 
-    char expr[760];
+    char expr[640];
     int clicked=0;
 
-    /* helper: deteksi tombol transport yang siap diklik (terlihat, bukan aria-hidden) */
+    /* deteksi tombol: ada/belum (berdasarkan elemen dengan rect) */
     snprintf(expr,sizeof(expr),
         "(function(){var lab='%s';"
-        "var btn=Array.from(document.querySelectorAll('[aria-label=\"'+lab+'\"]')).find(function(b){"
-        "  var r=b.getBoundingClientRect(); if(!(r.width>0&&r.height>0)) return false;"
-        "  if(b.getAttribute('aria-hidden')==='true') return false;"
-        "  return true;"
-        "});"
+        "var btn=Array.from(document.querySelectorAll('[aria-label=\"'+lab+'\"]')).find(function(b){var r=b.getBoundingClientRect();return r.width>0&&r.height>0;});"
         "if(!btn) return JSON.stringify({ok:false,err:'no_button'});"
         "var r=btn.getBoundingClientRect();"
         "return JSON.stringify({ok:true,x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)});"
@@ -3003,8 +2999,8 @@ static int cmd_nextprev(int fd, int is_next){
     if(r) free(r);
 
     if(!found){
-        /* tombol belum ada/terlihat: scroll kebawah 1x untuk memunculkan, lalu deteksi ulang */
-        fprintf(stderr,"[tvplay] tombol %s belum terlihat, scroll kebawah 1x lalu coba lagi\n", label);
+        /* tombol belum ada: scroll kebawah 1x untuk memunculkan, lalu deteksi ulang */
+        fprintf(stderr,"[tvplay] tombol %s belum ada, scroll kebawah 1x lalu coba lagi\n", label);
         char *kd=cdp_call(fd,"Input.dispatchKeyEvent",
             "{\"type\":\"keyDown\",\"key\":\"ArrowDown\",\"code\":\"ArrowDown\",\"windowsVirtualKeyCode\":40,\"nativeVirtualKeyCode\":40}",3000);
         if(kd) free(kd);
@@ -3018,14 +3014,14 @@ static int cmd_nextprev(int fd, int is_next){
     }
 
     if(found){
-        /* munculkan kontrol (scroll kebawah 1x) lalu tekan tombol sesuai perintah */
+        /* scroll kebawah 1x untuk memunculkan kontrol, lalu tekan tombol sesuai perintah */
         char *kd=cdp_call(fd,"Input.dispatchKeyEvent",
             "{\"type\":\"keyDown\",\"key\":\"ArrowDown\",\"code\":\"ArrowDown\",\"windowsVirtualKeyCode\":40,\"nativeVirtualKeyCode\":40}",3000);
         if(kd) free(kd);
         char *ku=cdp_call(fd,"Input.dispatchKeyEvent",
             "{\"type\":\"keyUp\",\"key\":\"ArrowDown\",\"code\":\"ArrowDown\",\"windowsVirtualKeyCode\":40,\"nativeVirtualKeyCode\":40}",3000);
         if(ku) free(ku);
-        sleep_ms(500);
+        sleep_ms(600);
         /* baca posisi terbaru lalu klik */
         char *r3=eval_value(fd,expr,4000);
         int x=0,y=0;
