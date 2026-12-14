@@ -2122,55 +2122,81 @@ static void key_char(int fd, char c){
    target sudah muncul di panel saran/hasil (kalau ya, langsung klik).
    return 0 = tile sudah diklik (caller tinggal menunggu halaman watch),
           1 = selesai mengetik tapi tile belum muncul, -1 = gagal. */
-/* Pastikan kotak telusur terbuka & papan tombol layar tampil. Dipanggil ulang
-   kalau kotak sempat hilang saat halaman re-render. */
+
+/* Klik entri "Telusuri/Search" di panduan kiri. Aman dari halaman mana pun
+   (beranda, #/browse Koleksi/Langganan, dll) — tidak perlu BACK beruntun yang
+   bisa keluar app, dan tidak perlu reload. */
+static int click_guide_search(int fd){
+    char *r=eval_value(fd,
+        "(function(){var best=null,all=document.querySelectorAll('*');"
+        "for(var i=0;i<all.length;i++){var e=all[i];"
+        "var t=(e.innerText||'').replace(/\\s+/g,' ').trim().toLowerCase();"
+        "if(t!=='telusuri'&&t!=='search')continue;"
+        "var tag=(e.tagName||'').toUpperCase();"
+        "if(tag!=='YTLR-GUIDE-ENTRY-RENDERER'&&tag!=='YTLR-BUTTON'&&tag!=='YTLR-AVATAR-LOCKUP'&&tag!=='DIV')continue;"
+        "var b=e.getBoundingClientRect(); if(b.width<80||b.height<30)continue;"
+        "var cx=Math.round(b.left+b.width/2),cy=Math.round(b.top+b.height/2);"
+        "var score=(tag==='YTLR-GUIDE-ENTRY-RENDERER'?4:tag==='YTLR-BUTTON'?3:tag==='YTLR-AVATAR-LOCKUP'?2:1);"
+        "if(!best||score>best.s) best={x:cx,y:cy,s:score};}"
+        "return best?JSON.stringify({x:best.x,y:best.y}):''; })()",2500);
+    if(!r) return -1;
+    const char *px=strstr(r,"\"x\":"); const char *py=strstr(r,"\"y\":");
+    int x=0,y=0; if(px&&py){ x=atoi(px+4); y=atoi(py+4); }
+    free(r);
+    if(x<=0||y<=0) return -1;
+    fprintf(stderr,"[tvplay] buka pencarian via panduan Telusuri (%d,%d)\n", x,y);
+    g_tap_site="guide-telusuri"; cdp_tap(fd,x,y);
+    return 0;
+}
+static int ensure_home(int fd);
+/* Pastikan kotak telusur terbuka & papan tombol layar tampil. Bekerja dari
+   route mana pun (beranda, #/browse Koleksi/Langganan, #/search?) tanpa BACK
+   berbahaya dan tanpa reload. */
 static int ensure_search_open(int fd){
-    if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] ensure_search_open\n");
-    pstate s; memset(&s,0,sizeof(s));
-    if(read_state(fd,&s)!=0) return -1;
-    if(watch_visible(&s)) return -1;
-    char map[6144];
-    if(kb_fetch(fd,map,sizeof(map))==0 && kb_has(map,"TELUSURI")){
-        char *t=searchbox_text(fd);
-        if(t){ free(t); return 0; }
+    char probe[6144];
+    pstate st; memset(&st,0,sizeof(st)); read_state(fd,&st);
+
+    /* sudah di halaman pencarian dan papan tombol tampil? */
+    if(kb_fetch(fd,probe,sizeof(probe))==0 && kb_has(probe,"TELUSURI"))
+        return 0;
+
+    /* route apa pun: klik entri "Telusuri" di panduan kiri. Ini membuka
+       halaman pencarian + papan tombol dari Koleksi/Beranda/Langganan, tanpa
+       BACK (BACK di luar watch/search bisa menutup app). */
+    if(click_guide_search(fd)==0){
+        for(int i=0;i<10;i++){
+            sleep_ms(220);
+            if(kb_fetch(fd,probe,sizeof(probe))==0 && kb_has(probe,"TELUSURI")) return 0;
+        }
     }
-    for(int attempt=0; attempt<3; attempt++){
-        int bx=0,by=0;
-        /* beranda baru kembali dari watch kadang belum merender kotak telusur:
-           tunggu sampai kotaknya ada, jangan langsung menyerah (dulu -> reload) */
-        for(int w=0; w<20; w++){
-            if(elem_center(fd,"ytlr-search-text-box",&bx,&by)==0) break;
-            sleep_ms(150);
+
+    /* Fallback: dari beranda, tap area ikon/lencana "Telusuri". */
+    memset(&st,0,sizeof(st)); read_state(fd,&st);
+    if(strcmp(st.hash,"#/")==0){
+        static const int pts[][2]={{516,102},{240,194},{170,102},{360,102},{516,160}};
+        int n=(int)(sizeof(pts)/sizeof(pts[0]));
+        for(int pass=0; pass<2; pass++){
+            for(int i=0;i<n;i++){
+                int tx=pts[i][0], ty=pts[i][1];
+                fprintf(stderr,"[tvplay] buka kotak telusur: tap (%d,%d) hash=%s attempt=%d\n",
+                        tx,ty,st.hash[0]?st.hash:"#/?", pass*n+i+1);
+                g_tap_site="buka-kotak"; cdp_tap(fd,tx,ty);
+                for(int w=0; w<8; w++){
+                    sleep_ms(220);
+                    if(kb_fetch(fd,probe,sizeof(probe))==0 && kb_has(probe,"TELUSURI")) return 0;
+                }
+            }
         }
-        if(bx<=0 || by<=0){
-            if(getenv("TVPLAY_DEBUG"))
-                fprintf(stderr,"[tvplay] kotak telusur belum ada (percobaan %d)\n", attempt+1);
-            sleep_ms(400);
-            continue;
-        }
-        if(getenv("TVPLAY_DEBUG"))
-            fprintf(stderr,"[tvplay] buka kotak telusur: tap (%d,%d) hash=%s attempt=%d\n",
-                    bx, by, s.hash[0]?s.hash:"?", attempt+1);
-        g_tap_site="buka-kotak"; cdp_tap(fd,bx,by);
-        /* papan tombol baru muncul setelah kotak telusur benar-benar fokus;
-           beri waktu render/animasi cukup (dulu 1,9s lalu menyerah) */
-        for(int i=0;i<24;i++){
-            sleep_ms(150);
-            if(kb_fetch(fd,map,sizeof(map))!=0 || !kb_has(map,"TELUSURI")) continue;
-            char *t=searchbox_text(fd);
-            if(t){ free(t); return 0; }
-        }
-        /* sekali lagi: ketuk kotak (fokus ulang) lalu tunggu lebih lama */
-        g_tap_site="buka-kotak"; cdp_tap(fd,bx,by);
-        for(int i=0;i<16;i++){
-            sleep_ms(150);
-            if(kb_fetch(fd,map,sizeof(map))!=0 || !kb_has(map,"TELUSURI")) continue;
-            char *t=searchbox_text(fd);
-            if(t){ free(t); return 0; }
-        }
-        if(getenv("TVPLAY_DEBUG"))
-            fprintf(stderr,"[tvplay] kotak telusur tidak membuka papan tombol (peta: %.40s)\n", map);
     }
+
+    /* Fallback terakhir: pastikan di beranda dulu lalu coba lagi. */
+    if(ensure_home(fd)==0){
+        if(click_guide_search(fd)==0){
+            for(int i=0;i<10;i++){ sleep_ms(220); if(kb_fetch(fd,probe,sizeof(probe))==0 && kb_has(probe,"TELUSURI")) return 0; }
+        }
+    }
+    if(getenv("TVPLAY_DEBUG"))
+        fprintf(stderr,"[tvplay] kotak telusur tidak membuka papan tombol\n");
     return -1;
 }
 
@@ -2406,18 +2432,14 @@ static int wait_watch_any(int fd){
 static int open_watch_search(int fd, const char *id, const char *query){
     if(!query || !*query) return -1;
 
-    /* Harus di beranda dulu: di sana kotak telusur benar-benar fokus dan papan
-       tombol muncul. Dari halaman hasil (#/search?) papan tombol tidak mau
-       muncul lagi -> dulu jatuh ke reload (splash). */
-    if(ensure_home(fd)!=0){
-        if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] pencarian: tidak bisa mencapai beranda\n");
-        return -1;
-    }
-
     for(int attempt=0; attempt<2; attempt++){
-        /* tiap percobaan mulai dari beranda: di halaman hasil papan tombol
-           sering tidak mau muncul lagi */
-        if(attempt && ensure_home(fd)!=0) continue;
+        /* percobaan ulang: bersihkan state pencarian. Di #/search? lebih
+           stabil balik beranda dulu; dari route lain (Koleksi/Langganan/dll)
+           jangan dipaksa BACK berbahaya — ensure_search_open klik panduan Telusuri. */
+        if(attempt){
+            pstate _st; memset(&_st,0,sizeof(_st)); read_state(fd,&_st);
+            if(strstr(_st.hash,"search")) ensure_home(fd);
+        }
         if(ensure_search_open(fd)!=0){
             if(getenv("TVPLAY_DEBUG"))
                 fprintf(stderr,"[tvplay] pencarian: kotak telusur tidak siap (percobaan %d)\n", attempt+1);
