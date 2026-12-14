@@ -716,6 +716,8 @@ static int get_status(int fd, char *vid, size_t vidsz, double *t, double *dur, i
     return 0;
 }
 
+static int recover_reload(int fd, const char *id);   /* fwd: dipakai cmd_play */
+
 static char *read_token(void){
     FILE *f=fopen(TOKEN_PATH,"r"); if(!f) return NULL;
     fseek(f,0,SEEK_END); long n=ftell(f); if(n<=0||n>65536){fclose(f);return NULL;} fseek(f,0,SEEK_SET);
