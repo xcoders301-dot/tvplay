@@ -2622,26 +2622,38 @@ static void send_arrow_key(int fd, const char *key, const char *code, int vk){
 
 static int pick_read_layout(int fd, int want, int *n, int *idx, int *tr, int *tc, int *fi, int *fr, int *fc, int *vis, int *tx, int *ty){
     *n=*idx=*tr=*tc=*fi=*fr=*fc=0; *vis=0; *tx=*ty=0;
-    char expr[2800];
+    char expr[4200];
     snprintf(expr,sizeof(expr),
         "(function(){var want=%d;var ls=document.querySelectorAll('yt-lockup-view-model');"
-        "var items=[];var ae=document.activeElement;"
+        "var all=[];var ae=document.activeElement;"
+        "function isShortEl(e){"
+        " var t=(e.innerText||'').replace(/\\s+/g,' ').trim();"
+        " if(/#shorts?\\b/i.test(t)) return true;"
+        " var hrefEl=e.querySelector('a[href]'); var href=hrefEl?(hrefEl.getAttribute('href')||''):'';"
+        " if(/\\/shorts\\//.test(href)) return true;"
+        " var ov=e.querySelectorAll('yt-thumbnail-overlay-badge-view-model,badge-shape,.badge-shape-wiz__text');"
+        " for(var j=0;j<ov.length;j++){ var bt=(ov[j].innerText||'').trim().toLowerCase(); if(bt==='shorts'||bt==='short') return true; }"
+        " var tn=e.tagName.toLowerCase(); if(tn.indexOf('short')>=0 && tn.indexOf('shortcut')<0) return true;"
+        " var p=e.parentElement; for(var k=0;k<6&&p;k++){ var pn=p.tagName.toLowerCase(); if(pn.indexOf('short')>=0 && pn.indexOf('shortcut')<0) return true; p=p.parentElement; }"
+        " return false; }"
         "for(var i=0;i<ls.length;i++){var e=ls[i],b=e.getBoundingClientRect(); if(b.width<200||b.height<120)continue;"
         "var cx=Math.round(b.left+b.width/2),cy=Math.round(b.top+b.height*0.33);"
         "var foc=(ae&&(e===ae||e.contains(ae)))?1:0;"
-        "items.push({i:i,x:cx,y:cy,top:Math.round(b.top),left:Math.round(b.left),f:foc});}"
-        "items.sort(function(a,b){var ra=Math.round(a.top/80),rb=Math.round(b.top/80); if(ra!==rb) return ra-rb; return a.left-b.left;});"
-        "if(!items.length) return JSON.stringify({n:0});"
-        "function rc(it){var rowTop=Math.round(it.top/80);var col=0,row=0;var rows=[];var seen={};"
-        " for(var k=0;k<items.length;k++){var rt=Math.round(items[k].top/80); if(!seen[rt]){seen[rt]=1;rows.push(rt);} }"
+        "all.push({i:i,x:cx,y:cy,top:Math.round(b.top),left:Math.round(b.left),f:foc,short:isShortEl(e)});}"
+        "all.sort(function(a,b){var ra=Math.round(a.top/80),rb=Math.round(b.top/80); if(ra!==rb) return ra-rb; return a.left-b.left;});"
+        "var items=all.filter(function(it){return !it.short;});"
+        "var skipped=all.length-items.length;"
+        "if(!items.length){ items=all; skipped=0; }"
+        "function rc(list,it){var rowTop=Math.round(it.top/80);var col=0,row=0;var rows=[];var seen={};"
+        " for(var k=0;k<list.length;k++){var rt=Math.round(list[k].top/80); if(!seen[rt]){seen[rt]=1;rows.push(rt);} }"
         " rows.sort(function(a,b){return a-b;}); for(var k=0;k<rows.length;k++){if(rows[k]===rowTop){row=k;break;}}"
-        " for(var k=0;k<items.length;k++){if(Math.round(items[k].top/80)===rowTop){ if(items[k].i===it.i) break; col++; }} return {row:row,col:col}; }"
+        " for(var k=0;k<list.length;k++){if(Math.round(list[k].top/80)===rowTop){ if(list[k].i===it.i) break; col++; }} return {row:row,col:col}; }"
         "var fidx=-1; for(var k=0;k<items.length;k++){ if(items[k].f){fidx=k;break;} }"
         "if(fidx<0){ for(var k=0;k<items.length;k++){ var cls=(ls[items[k].i].className||'').toString(); if(cls.indexOf('zylon-focus')>=0){fidx=k;break;} } }"
-        "var idx=Math.min(want,items.length)-1; var it=items[idx]; var t=rc(it);"
-        "var fr=0,fc=0; if(fidx>=0){ var p=rc(items[fidx]); fr=p.row; fc=p.col; }"
+        "var idx=Math.min(want,items.length)-1; var it=items[idx]; var t=rc(all,it);"
+        "var fr=0,fc=0; if(fidx>=0){ var p=rc(all,items[fidx]); fr=p.row; fc=p.col; }"
         "var vis=(it.y>=170&&it.y<=1030&&it.x>=60&&it.x<=1860)?1:0;"
-        "return JSON.stringify({n:items.length,idx:idx+1,tr:t.row,tc:t.col,fi:fidx+1,fr:fr,fc:fc,vis:vis,tx:it.x,ty:it.y});})()", want);
+        "return JSON.stringify({n:items.length,idx:idx+1,tr:t.row,tc:t.col,fi:fidx+1,fr:fr,fc:fc,vis:vis,tx:it.x,ty:it.y,all:all.length,sk:skipped});})()", want);
     char *r=eval_value(fd,expr,3000);
     if(!r) return -1;
     const char *p;
