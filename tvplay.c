@@ -2682,46 +2682,74 @@ static int pick_result_any(int fd, int tries, int delay_ms, char *outid, size_t 
             return 0;
         }
 
-        /* target offscreen: butuh navigasi spatial zylon. Pastikan fokus di grid dulu. */
+        /* target offscreen: navigasi spatial zylon.
+           Prioritas: kalau posisi fokus diketahui, gerak relatif.
+           Jangan normalisasi pakai ArrowUp buta (bisa keluar ke tab/filter). */
         if(fi<=0){
             send_arrow_key(fd,"ArrowDown","ArrowDown",40); sleep_ms(180);
             pick_read_layout(fd,pick_index,&n,&idx,&tr,&tc,&fi,&fr,&fc,&vis,&tx,&ty);
             if(fi<=0){
-                send_arrow_key(fd,"ArrowRight","ArrowRight",39); sleep_ms(150);
+                send_arrow_key(fd,"ArrowLeft","ArrowLeft",37); sleep_ms(120);
+                pick_read_layout(fd,pick_index,&n,&idx,&tr,&tc,&fi,&fr,&fc,&vis,&tx,&ty);
+            }
+            if(fi<=0){
+                send_arrow_key(fd,"ArrowDown","ArrowDown",40); sleep_ms(180);
                 pick_read_layout(fd,pick_index,&n,&idx,&tr,&tc,&fi,&fr,&fc,&vis,&tx,&ty);
             }
         }
 
         if(fi>0){
             int dr = tr - fr;
-            if(dr>0){ for(int k=0;k<dr;k++){ send_arrow_key(fd,"ArrowDown","ArrowDown",40); sleep_ms(180); } }
-            else if(dr<0){ for(int k=0;k<-dr;k++){ send_arrow_key(fd,"ArrowUp","ArrowUp",38); sleep_ms(150); } }
+            if(dr>0){ for(int k=0;k<dr && k<10;k++){ send_arrow_key(fd,"ArrowDown","ArrowDown",40); sleep_ms(180); } }
+            else if(dr<0){ for(int k=0;k<-dr && k<6;k++){ send_arrow_key(fd,"ArrowUp","ArrowUp",38); sleep_ms(150); } }
             pick_read_layout(fd,pick_index,&n,&idx,&tr,&tc,&fi,&fr,&fc,&vis,&tx,&ty);
             if(fi>0){
                 int dc = tc - fc;
-                if(dc>0){ for(int k=0;k<dc;k++){ send_arrow_key(fd,"ArrowRight","ArrowRight",39); sleep_ms(180); } }
-                else if(dc<0){ for(int k=0;k<-dc;k++){ send_arrow_key(fd,"ArrowLeft","ArrowLeft",37); sleep_ms(150); } }
+                if(dc>0){ for(int k=0;k<dc && k<12;k++){ send_arrow_key(fd,"ArrowRight","ArrowRight",39); sleep_ms(180); } }
+                else if(dc<0){ for(int k=0;k<-dc && k<12;k++){ send_arrow_key(fd,"ArrowLeft","ArrowLeft",37); sleep_ms(150); } }
             } else {
-                for(int k=0;k<10;k++){ send_arrow_key(fd,"ArrowLeft","ArrowLeft",37); sleep_ms(80); }
-                for(int k=0;k<tc;k++){ send_arrow_key(fd,"ArrowRight","ArrowRight",39); sleep_ms(180); }
+                /* kehilangan fokus setelah pindah row: ke kiri lalu kanan ke kolom target */
+                for(int k=0;k<12;k++){ send_arrow_key(fd,"ArrowLeft","ArrowLeft",37); sleep_ms(80); }
+                for(int k=0;k<tc && k<12;k++){ send_arrow_key(fd,"ArrowRight","ArrowRight",39); sleep_ms(180); }
             }
         } else {
-            /* fallback terakhir untuk offscreen tanpa fokus terdeteksi */
-            for(int k=0;k<10;k++){ send_arrow_key(fd,"ArrowLeft","ArrowLeft",37); sleep_ms(80); }
-            for(int k=0;k<6;k++){ send_arrow_key(fd,"ArrowUp","ArrowUp",38); sleep_ms(80); }
-            for(int k=0;k<tr;k++){ send_arrow_key(fd,"ArrowDown","ArrowDown",40); sleep_ms(180); }
-            for(int k=0;k<tc;k++){ send_arrow_key(fd,"ArrowRight","ArrowRight",39); sleep_ms(180); }
+            /* fallback konservatif: jangan ArrowUp (keluar grid). */
+            for(int k=0;k<12;k++){ send_arrow_key(fd,"ArrowLeft","ArrowLeft",37); sleep_ms(80); }
+            for(int k=0;k<tr && k<10;k++){ send_arrow_key(fd,"ArrowDown","ArrowDown",40); sleep_ms(180); }
+            for(int k=0;k<tc && k<12;k++){ send_arrow_key(fd,"ArrowRight","ArrowRight",39); sleep_ms(180); }
         }
 
-        sleep_ms(250);
-        int n2=0,idx2=0,tr2=0,tc2=0,fi2=0,fr2=0,fc2=0,vis2=0,tx2=0,ty2=0;
-        if(pick_read_layout(fd,pick_index,&n2,&idx2,&tr2,&tc2,&fi2,&fr2,&fc2,&vis2,&tx2,&ty2)==0 && fi2==idx2 && idx2>0){
-            fprintf(stderr,"[tvplay] pilih hasil #%d/%d (fokus terkonfirmasi)\n", idx2, n2);
-            send_enter_key(fd);
-            return 0;
+        /* koreksi kecil: pastikan fokus benar-benar di target sebelum Enter */
+        int ok_focus=0;
+        for(int attempt=0; attempt<6; attempt++){
+            sleep_ms(220);
+            int n2=0,idx2=0,tr2=0,tc2=0,fi2=0,fr2=0,fc2=0,vis2=0,tx2=0,ty2=0;
+            if(pick_read_layout(fd,pick_index,&n2,&idx2,&tr2,&tc2,&fi2,&fr2,&fc2,&vis2,&tx2,&ty2)!=0) break;
+            n=n2; idx=idx2;
+            if(fi2==idx2 && idx2>0){ ok_focus=1; break; }
+            if(fi2<=0 || n2<=0) break;
+            int dr = tr2 - fr2;
+            int dc = tc2 - fc2;
+            fprintf(stderr,"[tvplay] koreksi fokus: sekarang #%d target #%d (dr=%d dc=%d)\n", fi2, idx2, dr, dc);
+            if(dr==0 && dc==0) { ok_focus=1; break; }
+            if(dr>0){ for(int k=0;k<dr && k<6;k++){ send_arrow_key(fd,"ArrowDown","ArrowDown",40); sleep_ms(170); } }
+            else if(dr<0){ for(int k=0;k<-dr && k<6;k++){ send_arrow_key(fd,"ArrowUp","ArrowUp",38); sleep_ms(150); } }
+            pick_read_layout(fd,pick_index,&n2,&idx2,&tr2,&tc2,&fi2,&fr2,&fc2,&vis2,&tx2,&ty2);
+            if(fi2>0){
+                dc = tc2 - fc2;
+                if(dc>0){ for(int k=0;k<dc && k<10;k++){ send_arrow_key(fd,"ArrowRight","ArrowRight",39); sleep_ms(170); } }
+                else if(dc<0){ for(int k=0;k<-dc && k<10;k++){ send_arrow_key(fd,"ArrowLeft","ArrowLeft",37); sleep_ms(140); } }
+            }
         }
-        fprintf(stderr,"[tvplay] pilih hasil #%d/%d via navigasi (target row=%d col=%d, fokus=%d)\n",
-                idx>0?idx:pick_index, n, tr, tc, fi2>0?fi2:fi);
+        int n3=0,idx3=0,tr3=0,tc3=0,fi3=0,fr3=0,fc3=0,vis3=0,tx3=0,ty3=0;
+        if(pick_read_layout(fd,pick_index,&n3,&idx3,&tr3,&tc3,&fi3,&fr3,&fc3,&vis3,&tx3,&ty3)==0 && fi3==idx3 && idx3>0) ok_focus=1;
+        if(!ok_focus){
+            if(fi3>0 && idx3>0 && fi3!=idx3){
+                fprintf(stderr,"[tvplay] fokus tidak tepat (fokus=#%d target=#%d), batalkan Enter\n", fi3, idx3);
+                return -1;
+            }
+        }
+        fprintf(stderr,"[tvplay] pilih hasil #%d/%d\n", idx3>0?idx3:(idx>0?idx:pick_index), n3>0?n3:n);
         send_enter_key(fd);
         return 0;
     }
