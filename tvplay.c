@@ -1969,6 +1969,22 @@ static int kb_clear(int fd, char *map, size_t cap){
     return 0;
 }
 
+/* ketik satu karakter via event keyboard (dipakai untuk angka: layout papan
+   huruf tidak memuat angka, dan berpindah layout membuat peta tombol basi) */
+static void key_char(int fd, char c){
+    char p[320], ks[2]={c,0};
+    snprintf(p,sizeof(p),
+        "{\"type\":\"keyDown\",\"windowsVirtualKeyCode\":%d,\"nativeVirtualKeyCode\":%d,"
+        "\"key\":\"%s\",\"code\":\"%s\",\"text\":\"%s\",\"unmodifiedText\":\"%s\"}",
+        (int)(unsigned char)c,(int)(unsigned char)c,ks,ks,ks,ks);
+    char *r=cdp_call(fd,"Input.dispatchKeyEvent",p,2500); if(r) free(r);
+    snprintf(p,sizeof(p),
+        "{\"type\":\"keyUp\",\"windowsVirtualKeyCode\":%d,\"nativeVirtualKeyCode\":%d,"
+        "\"key\":\"%s\",\"code\":\"%s\"}",
+        (int)(unsigned char)c,(int)(unsigned char)c,ks,ks);
+    r=cdp_call(fd,"Input.dispatchKeyEvent",p,2500); if(r) free(r);
+}
+
 /* cek apakah kotak sudah berisi awalan sepanjang k karakter */
 static int kb_prefix_ok(int fd, const char *want, int k){
     char *got=searchbox_text(fd);
@@ -1989,20 +2005,18 @@ static int kb_type(int fd, const char *q, int fast){
     for(const char *p=q;*p && k<wl;p++){
         unsigned char c=(unsigned char)*p;
         char label[16]={0};
-        int digit=0, switched=0;
+        int digit=0;
         if(c==' ') snprintf(label,sizeof(label),"SPASI");
         else if(isalpha(c)) label[0]=(char)toupper(c);
-        else if(isdigit(c)){ label[0]=(char)c; digit=1; }
+        else if(isdigit(c)) digit=1;
         else continue;
-        if(digit && !kb_has(map,label)){
-            if(kb_tap_mode(fd,map,"&123",fast)!=0) return -1;
-            sleep_ms(300);
-            if(kb_fetch(fd,map,sizeof(map))!=0) return -1;
-            switched=1;
-        }
         int done=0;
         for(int attempt=0;attempt<3 && !done;attempt++){
-            if(kb_tap_mode(fd,map,label,attempt==0?fast:0)!=0) return -1;
+            if(digit) key_char(fd,(char)c);
+            else{
+                if(kb_lookup(map,label,0,NULL,NULL)!=0) kb_fetch(fd,map,sizeof(map));
+                if(kb_tap_mode(fd,map,label,attempt==0?fast:0)!=0) return -1;
+            }
             sleep_ms(attempt==0?(fast?45:85):130);
             done = kb_prefix_ok(fd,want,k+1);
         }
@@ -2014,14 +2028,6 @@ static int kb_type(int fd, const char *q, int fast){
             return -1;
         }
         k++;
-        if(switched){
-            kb_fetch(fd,map,sizeof(map));
-            int x=0,y=0;
-            if(kb_lookup(map,"ABC",1,&x,&y)==0||kb_lookup(map,"abc",1,&x,&y)==0){
-                cdp_tap(fd,x,y); sleep_ms(220);
-                kb_fetch(fd,map,sizeof(map));
-            }
-        }
     }
     char *got=searchbox_text(fd);
     int ok = got && !strcmp(got,want);
