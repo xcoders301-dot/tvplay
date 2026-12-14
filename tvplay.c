@@ -1883,6 +1883,17 @@ int main(int argc, char **argv){
     /* volume/mute lewat UPnP (tidak perlu CDP/YouTube) */
     if(!strcmp(cmd,"watch") && argi<argc && !strcmp(argv[argi],"stop")) return cmd_watch_stop();
 
+    /* guard + pid sedini mungkin agar dua instance tidak balapan */
+    if(!strcmp(cmd,"watch")){
+        pid_t other=watch_running_pid();
+        if(other>0 && other!=getpid()){
+            fprintf(stderr,"watch: sudah berjalan (pid %d) — hentikan dulu: tvplay watch stop\n",(int)other);
+            return 3;
+        }
+        char pb[32]; snprintf(pb,sizeof(pb),"%d",(int)getpid());
+        write_small_file(WATCH_PID_PATH,pb);
+    }
+
     if(!strcmp(cmd,"vol")||!strcmp(cmd,"volume")) return cmd_vol(argc, argv, argi);
     if(!strcmp(cmd,"mute")) return cmd_mute(argc, argv, argi);
 
