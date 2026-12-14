@@ -1906,41 +1906,11 @@ static int try_confirm_play(int fd){
     return 0;
 }
 
-/* recovery: player nyangkut CUED / readyState 0 (media pipeline mati setelah suspend)
-   -> hard reload halaman, tunggu player API, lalu load video lagi */
+/* recovery reload dinonaktifkan (sesuai permintaan): jangan reload halaman agar tidak ada splash */
 static int recover_reload(int fd, const char *id){
-    fprintf(stderr,"[tvplay] player nyangkut (cued/rs=0) -> hard reload halaman\n");
-    char *r=eval_value(fd,"(function(){try{location.reload();return 'reload';}catch(e){return String(e);}})()",3000);
-    if(r) free(r);
-
-    int ok=0;
-    double deadline=now_ms()+15000;   /* absolut, bukan 60x250ms yang bisa membengkak */
-    while(now_ms()<deadline){
-        sleep_ms(250);
-        if(picker_visible_cdp(fd)){ try_select_profile(fd); sleep_ms(600); }
-        double rem=deadline-now_ms(); if(rem<=0) break;
-        int budget=(rem>2000)?2000:(int)rem;
-        char *v=eval_value(fd,"(function(){var g=window._yttv&&window._yttv.Gn;return (g&&typeof g.loadVideoById==='function')?'1':'0';})()",budget);
-        if(v && strcmp(v,"1")==0){ ok=1; free(v); break; }
-        if(v) free(v);
-    }
-    if(!ok){ fprintf(stderr,"[tvplay] player API tidak kembali setelah reload\n"); return -1; }
-    g_last_open_reload=1;
-    fprintf(stderr,"[tvplay] halaman siap lagi (%d ms)\n", 0);
-    if(picker_visible_cdp(fd)){ try_select_profile(fd); sleep_ms(600); }
-    if(!id || !*id) return 0;
-
-    char expr[768];
-    snprintf(expr,sizeof(expr),
-        "(function(){try{var g=window._yttv&&window._yttv.Gn;if(!g||!g.loadVideoById) return JSON.stringify({ok:false,err:'no player'});"
-        "g.loadVideoById({videoId:'%s'}); if(g.playVideo) g.playVideo(); return JSON.stringify({ok:true});"
-        "}catch(e){return JSON.stringify({ok:false,err:String(e).slice(0,120)});}})()", id);
-    char *lr=eval_value(fd,expr,4000);
-    if(!lr) return -1;
-    int lrc=json_ok(lr);
-    free(lr);
-    if(lrc && try_confirm_play(fd)) sleep_ms(500);
-    return lrc?0:-1;
+    (void)fd; (void)id;
+    fprintf(stderr,"[tvplay] fallback reload dinonaktifkan (skip hard reload)\n");
+    return -1;
 }
 
 /* paksa app tampil ke depan: kill + launch ulang (satu-satunya cara yang bekerja
@@ -2767,32 +2737,8 @@ static int open_watch(int fd, const char *id, double pos, int quick){
         }
         if(t<2) sleep_ms(t==0?600:1200);
     }
-    g_last_open_reload=1;
-    fprintf(stderr,"[tvplay] buka halaman watch via reload (tanpa restart app)\n");
-    char *r=eval_value(fd,expr,2500); if(r) free(r);
-
-    int ready=0;
-    for(int i=0;i<48;i++){
-        sleep_ms(250);
-        if(picker_visible_cdp(fd)){ try_select_profile(fd); sleep_ms(500); }
-        char *v=eval_value(fd,"(function(){try{var g=window._yttv&&window._yttv.Gn;"
-            "return (g&&typeof g.loadVideoById==='function')?'1':'0';}catch(e){return '0';}})()",1500);
-        if(v && !strcmp(v,"1")){ ready=1; free(v); break; }
-        if(v) free(v);
-    }
-    if(!ready){ fprintf(stderr,"[tvplay] player API belum siap setelah reload\n"); return -1; }
-    if(picker_visible_cdp(fd)){ try_select_profile(fd); sleep_ms(500); }
-    if(open_watch_native(fd,id,pos,0)==0){
-        g_last_open_reload=0;   /* beranda + kartu = layar normal, bukan layar hitam */
-        fprintf(stderr,"[tvplay] watch dibuka via kartu beranda setelah reload\n");
-        return 0;
-    }
-    if(g_query_text && open_watch_search(fd,id,g_query_text)==0){
-        g_last_open_reload=0;
-        fprintf(stderr,"[tvplay] watch dibuka via pencarian setelah reload\n");
-        return 0;
-    }
-    return load_at(fd,id,pos);
+    fprintf(stderr,"[tvplay] fallback reload dinonaktifkan (skip reload halaman)\n");
+    return -1;
 }
 
 static volatile sig_atomic_t g_stop=0;
