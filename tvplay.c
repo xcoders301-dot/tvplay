@@ -1078,6 +1078,7 @@ static int cmd_play(int fd, const char *query){
         free(res); free(id); return 3;
     }
     free(res);
+    if(try_confirm_play(fd)) sleep_ms(500);
 
     /* cek picker singkat (cold start bisa muncul telat); tidak ada picker = tidak nunggu */
     if(picker_visible_cdp(fd)) wait_and_select_profile(fd, 1500);
@@ -1113,6 +1114,7 @@ static int cmd_play(int fd, const char *query){
     for(int i=0;i<8;i++){
         if(waits[i]) sleep_ms(waits[i]);
         if(read_state(fd,&s)<0) continue;
+        if(s.paused!=0 && s.rs<=1 && try_confirm_play(fd)){ sleep_ms(500); read_state(fd,&s); }
         if(getenv("TVPLAY_DEBUG") || i==0)
             fprintf(stderr,"[tvplay] tick %d vid=%s t=%.1f dur=%.1f paused=%s rs=%d\n", i, s.vid, s.t, s.dur, (s.paused==1?"true":(s.paused==0?"false":"unknown")), s.rs);
         if(!strcmp(s.vid,id) && s.dur>60.0 && s.paused==0 && (s.t>0.2 || s.rs>=2)){
@@ -1179,6 +1181,32 @@ static int cmd_play(int fd, const char *query){
     return ret;
 }
 
+/* dialog YouTube TV: "Anda ingin memutar video ini? ... Ya, putar"
+   muncul saat loadVideoById dari luar tanpa gesture (cold start) */
+static int try_confirm_play(int fd){
+    const char *js =
+        "(function(){var b=(document.body&&document.body.innerText)||'';"
+        "if(b.indexOf('Anda ingin memutar video ini')<0 && b.indexOf('diminta dari luar aplikasi')<0) return '';"
+        "var all=document.querySelectorAll('*');"
+        "for(var i=0;i<all.length;i++){var e=all[i],t=(e.innerText||'').trim();"
+        "if(t.length<3||t.length>20) continue;"
+        "if(t.indexOf('putar')<0) continue;"
+        "var r=e.getBoundingClientRect(); if(r.width<40||r.height<15) continue;"
+        "return JSON.stringify({x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),t:t});}return '';})()";
+    char *v=eval_value(fd,js,3000);
+    if(!v || !*v){ if(v) free(v); return 0; }
+    const char *px=strstr(v,"\"x\":"); const char *py=strstr(v,"\"y\":");
+    int x=px?atoi(px+4):0, y=py?atoi(py+4):0;
+    if(x>0 && y>0){
+        fprintf(stderr,"[tvplay] dialog konfirmasi terdeteksi -> klik 'putar' (%d,%d)\n", x, y);
+        cdp_tap(fd,x,y);
+        free(v);
+        return 1;
+    }
+    free(v);
+    return 0;
+}
+
 /* recovery: player nyangkut CUED / readyState 0 (media pipeline mati setelah suspend)
    -> hard reload halaman, tunggu player API, lalu load video lagi */
 static int recover_reload(int fd, const char *id){
@@ -1208,6 +1236,7 @@ static int recover_reload(int fd, const char *id){
     if(!lr) return -1;
     int lrc=(strstr(lr,"\"ok\":false")==NULL);
     free(lr);
+    if(lrc && try_confirm_play(fd)) sleep_ms(500);
     return lrc?0:-1;
 }
 
@@ -1220,6 +1249,7 @@ static int cmd_ensure(int fd){
 
     pstate s; memset(&s,0,sizeof(s));
     if(read_state(fd,&s)<0){ fprintf(stderr,"error: gagal baca status\n"); return 1; }
+    if(s.paused!=0 && s.rs<=1 && try_confirm_play(fd)){ sleep_ms(500); read_state(fd,&s); }
 
     int loaded=0;
     if(!s.vid || s.dur<1.0 || s.rs<=0){
