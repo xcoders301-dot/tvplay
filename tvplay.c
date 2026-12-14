@@ -1105,12 +1105,22 @@ static int cmd_play(int fd, const char *query){
             prev_t=s.t; good=1;   /* kandidat: butuh 1 sampel lagi */
         }
     }
-    /* kalau belum terbukti maju dari 2 sampel berurutan, konfirmasi singkat */
+    /* kalau belum terbukti maju dari 2 sampel berurutan, konfirmasi singkat.
+       Buffering awal (cold start) bisa lambat: kalau masih paused=0 & rs>=2,
+       beri satu window tambahan sebelum menyatakan gagal. */
     if(!(good && delta>0.15)){
         good=0;
         t1=s.t; sleep_ms(400); read_state(fd,&s);
         delta=s.t-t1;
-        if(delta>0.2 && s.paused==0 && !strcmp(s.vid,id) && s.dur>60.0) good=1;
+        if(delta>0.2 && s.paused==0 && !strcmp(s.vid,id) && s.dur>60.0){
+            good=1;
+        } else if(s.paused==0 && s.rs>=2 && !strcmp(s.vid,id) && s.dur>60.0){
+            /* masih buffering/merangkak: satu kesempatan lagi */
+            double tbase=s.t;
+            sleep_ms(700); read_state(fd,&s);
+            delta += (s.t-tbase);
+            if(delta>0.2 && s.paused==0) good=1;
+        }
     }
 
     int loop_rc = apply_loop(fd, OPT_LOOP);
