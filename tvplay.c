@@ -1899,7 +1899,7 @@ static int find_target_tile(int fd, const char *id, int tries, int delay_ms, int
             "if(hay.indexOf(id)<0)continue;"
             "var p=e;for(var d=0;d<6&&p;d++,p=p.parentElement){var r=p.getBoundingClientRect();"
             "if(r.width>=320&&r.height>=180&&r.width<=1200&&r.height<=800"
-            "&&r.top>-20&&r.top<950&&r.left>-20&&r.left+r.width<=1940){"
+            "&&r.top>-20&&r.top<1050&&r.left>-20&&r.left+r.width<=1940){"
             "var a=r.width*r.height;"
             "if(!best||a<best.a)best={x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)};"
             "break;}}}"
@@ -2216,6 +2216,15 @@ static int open_watch_search(int fd, const char *id, const char *query){
             fprintf(stderr,"[tvplay] klik hasil pencarian (%d,%d) -> navigasi watch tanpa reload\n", x, y);
             cdp_tap(fd,x,y);
             if(wait_watch_target(fd,id)==0) return 0;
+        }
+        if(getenv("TVPLAY_DEBUG")){
+            char *d=eval_value(fd,
+                "(function(){var n=0,ids=[];var im=document.images;"
+                "for(var i=0;i<im.length;i++){var s=im[i].src||'';if(s.indexOf('ytimg')>=0){n++;"
+                "if(ids.length<8)ids.push(s.replace(/^.*\\//,'').slice(0,24));}}"
+                "return JSON.stringify({hash:location.hash,imgs:n,ids:ids,"
+                "txt:(document.body.innerText||'').replace(/\\s+/g,' ').slice(0,120)});})()",2500);
+            if(d){ fprintf(stderr,"[tvplay] diagnosa hasil: %s\n", d); free(d); }
         }
     }
     /* percobaan kedua: buka lagi kotak telusur lalu ketik lebih lambat */
