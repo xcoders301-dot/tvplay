@@ -2659,9 +2659,33 @@ static int pick_read_layout(int fd, int want, int *n, int *idx, int *tr, int *tc
     return 0;
 }
 
+static void pick_reset_scroll(int fd){
+    /* Reset scroll shelf hasil yang mungkin digeser manual, supaya urutan/koordinat stabil. */
+    static const char *expr =
+        "(function(){var n=0;"
+        "var ls=document.querySelectorAll('yt-lockup-view-model');"
+        "var seen=[];"
+        "function mark(el){for(var i=0;i<seen.length;i++){if(seen[i]===el) return true;} seen.push(el); return false;}"
+        "for(var i=0;i<ls.length;i++){var p=ls[i].parentElement; for(var k=0;k<16&&p;k++){"
+        " if(!mark(p) && (p.scrollLeft>0||p.scrollTop>0) && (p.scrollWidth>p.clientWidth+20||p.scrollHeight>p.clientHeight+20)){"
+        "  p.scrollLeft=0; p.scrollTop=0; n++; }"
+        " p=p.parentElement; }}"
+        "var scs=document.querySelectorAll('yt-virtual-list, .NUDen');"
+        "for(var i=0;i<scs.length;i++){var sc=scs[i]; if(sc.scrollLeft>0||sc.scrollTop>0){sc.scrollLeft=0;sc.scrollTop=0;}}"
+        "try{window.scrollTo(0,0);}catch(e){}"
+        "return String(n);})()";
+    char *r=eval_value(fd, expr, 2500);
+    if(r){
+        if(atoi(r)>0) fprintf(stderr,"[tvplay] reset scroll hasil (%s container)\n", r);
+        free(r);
+    }
+}
+
 static int pick_result_any(int fd, int tries, int delay_ms, char *outid, size_t cap, int pick_index){
     if(outid && cap) outid[0]=0;
     if(pick_index < 1) pick_index = 1;
+    pick_reset_scroll(fd);
+    sleep_ms(200);
     for(int i=0;i<tries;i++){
         if(i) sleep_ms(delay_ms);
         int n=0,idx=0,tr=0,tc=0,fi=0,fr=0,fc=0,vis=0,tx=0,ty=0;
