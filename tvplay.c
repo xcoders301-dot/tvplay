@@ -2698,7 +2698,13 @@ static int pick_result_any(int fd, int tries, int delay_ms, char *outid, size_t 
             }
         }
 
-        if(fi>0){
+        /* kalau fokus masih tak terdeteksi, jangan nebak-nebak kirim Enter */
+        if(fi<=0){
+            fprintf(stderr,"[tvplay] fokus hasil tidak terdeteksi, batalkan pick #%d\n", pick_index);
+            return -1;
+        }
+
+        {
             int dr = tr - fr;
             if(dr>0){ for(int k=0;k<dr && k<10;k++){ send_arrow_key(fd,"ArrowDown","ArrowDown",40); sleep_ms(180); } }
             else if(dr<0){ for(int k=0;k<-dr && k<6;k++){ send_arrow_key(fd,"ArrowUp","ArrowUp",38); sleep_ms(150); } }
@@ -2712,11 +2718,6 @@ static int pick_result_any(int fd, int tries, int delay_ms, char *outid, size_t 
                 for(int k=0;k<12;k++){ send_arrow_key(fd,"ArrowLeft","ArrowLeft",37); sleep_ms(80); }
                 for(int k=0;k<tc && k<12;k++){ send_arrow_key(fd,"ArrowRight","ArrowRight",39); sleep_ms(180); }
             }
-        } else {
-            /* fallback konservatif: jangan ArrowUp (keluar grid). */
-            for(int k=0;k<12;k++){ send_arrow_key(fd,"ArrowLeft","ArrowLeft",37); sleep_ms(80); }
-            for(int k=0;k<tr && k<10;k++){ send_arrow_key(fd,"ArrowDown","ArrowDown",40); sleep_ms(180); }
-            for(int k=0;k<tc && k<12;k++){ send_arrow_key(fd,"ArrowRight","ArrowRight",39); sleep_ms(180); }
         }
 
         /* koreksi kecil: pastikan fokus benar-benar di target sebelum Enter */
@@ -2748,8 +2749,10 @@ static int pick_result_any(int fd, int tries, int delay_ms, char *outid, size_t 
                 fprintf(stderr,"[tvplay] fokus tidak tepat (fokus=#%d target=#%d), batalkan Enter\n", fi3, idx3);
                 return -1;
             }
+            fprintf(stderr,"[tvplay] fokus target #%d tidak bisa dikonfirmasi (fokus=%d), batalkan Enter\n", idx3>0?idx3:pick_index, fi3);
+            return -1;
         }
-        fprintf(stderr,"[tvplay] pilih hasil #%d/%d\n", idx3>0?idx3:(idx>0?idx:pick_index), n3>0?n3:n);
+        fprintf(stderr,"[tvplay] pilih hasil #%d/%d (fokus terkonfirmasi)\n", idx3>0?idx3:(idx>0?idx:pick_index), n3>0?n3:n);
         send_enter_key(fd);
         return 0;
     }
