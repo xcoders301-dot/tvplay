@@ -20,7 +20,7 @@ tvplay status
 
 ## Build
 
-Binary statis aarch64, di-build di GitHub Actions (`.github/workflows/build-tvplay.yml`):
+Binary statis aarch64, di-build di GitHub Actions (`.github/workflows/build.yml`):
 
 ```bash
 gh workflow run build-tvplay --ref main
@@ -46,6 +46,8 @@ tvplay pause | resume | stop
 tvplay seek <detik> | back <detik> | fwd <detik>
 tvplay repeat on|off | repeat
 tvplay port
+tvplay vol [get|0-100]        # UPnP, tidak butuh CDP
+tvplay mute [get|0|1|on|off]  # UPnP, tidak butuh CDP
 ```
 
 Contoh:
@@ -78,6 +80,11 @@ paused=false loop=true`.
   YouTube TV tetap menunjuk video lama; `play` menulis
   `history.replaceState(... '#/watch?v=<id>&list=RD<id>')` agar `status`
   konsisten dengan yang benar-benar diputar.
+- **Auto-ensure saat port CDP mati.** Perintah yang butuh CDP (`play`,
+  `resume`, `front`, `watch`, `repeat`, `seek`, `pause`, `stop`, `back`,
+  `fwd`) menjalankan `ensure` lebih dulu lalu melanjutkan perintah.
+  `status`, `port`, `vol`, `mute` sengaja tetap read-only / UPnP dan tidak
+  menyalakan TizenBrew.
 - **Tanpa watcher/daemon.** Tidak ada proses yang tersisa setelah perintah
   selesai; andalkan `play -r` untuk loop.
 
@@ -100,6 +107,7 @@ paused=false loop=true`.
 | `ensure` (setelah minimize) | 0,5–1 s |
 | `play` warm (sudah di player/beranda) | ~3,4–3,9 s |
 | Cold start (TizenBrew boot + modul + profil) | ~24 s |
+| Auto-ensure (port mati) + lanjut perintah | ~8–12 s |
 
 ## Konfigurasi
 
@@ -107,3 +115,7 @@ paused=false loop=true`.
 - Cache: `/root/tv/data/` (`cdp_port`, `loop`, `last_vid`, `last_pos`,
   `search_cache`)
 - App TizenBrew: `xvvl3S1bvH.TizenBrewStandalone`
+
+## Riwayat
+
+Lihat [`CHANGELOG.md`](CHANGELOG.md). Rilis saat ini: **v1.0.3** (hardening).
