@@ -697,18 +697,21 @@ typedef struct {
     int rs;       /* video.readyState */
     int loop;     /* -1 unknown */
     long frames;  /* video.getVideoPlaybackQuality().totalVideoFrames, -1 unknown */
+    char hash[96];/* location.hash; halaman watch berisi "watch", beranda "#/" */
+    int muted;    /* video.muted: preview thumbnail di beranda = true, -1 unknown */
 } pstate;
 
 /* satu roundtrip CDP: visibilitas webview + status player + loop */
 static int read_state(int fd, pstate *s){
     if(!s) return -1;
     memset(s,0,sizeof(*s));
-    s->paused=-1; s->loop=-1; s->rs=-1; s->frames=-1;
+    s->paused=-1; s->loop=-1; s->rs=-1; s->frames=-1; s->muted=-1;
     const char *expr =
         "(function(){try{"
         "var g=window._yttv&&window._yttv.Gn;"
-        "var o={vid:'',t:0,dur:0,paused:null,title:'',vis:(document.visibilityState||''),rs:-1,loop:null};"
+        "var o={vid:'',t:0,dur:0,paused:null,title:'',vis:(document.visibilityState||''),rs:-1,loop:null,hash:(location.hash||''),muted:null};"
         "var v=document.querySelector('video'); if(v){o.rs=v.readyState;"
+        "  try{o.muted=!!v.muted;}catch(e){}"
         "  try{var q=v.getVideoPlaybackQuality&&v.getVideoPlaybackQuality(); if(q) o.f=q.totalVideoFrames;}catch(e){}}"
         "o.f=(typeof o.f==='number')?o.f:-1;"
         "if(g){"
@@ -737,9 +740,14 @@ static int read_state(int fd, pstate *s){
     if(json_get_string(v,"rs",tmp,sizeof(tmp))) s->rs=atoi(tmp);
     if(json_get_string(v,"loop",tmp,sizeof(tmp))){ if(!strcmp(tmp,"true")) s->loop=1; else if(!strcmp(tmp,"false")) s->loop=0; }
     if(json_get_string(v,"f",tmp,sizeof(tmp))) s->frames=atol(tmp);
+    if(json_get_string(v,"hash",tmp,sizeof(tmp))){ strncpy(s->hash,tmp,sizeof(s->hash)-1); }
+    if(json_get_string(v,"muted",tmp,sizeof(tmp))){ if(!strcmp(tmp,"true")) s->muted=1; else if(!strcmp(tmp,"false")) s->muted=0; }
     free(v);
     return 0;
 }
+
+/* halaman player sebenarnya (bukan beranda/preview): hash berisi "watch" */
+static int on_watch(const pstate *s){ return s && strstr(s->hash,"watch")!=NULL; }
 
 static int get_status(int fd, char *vid, size_t vidsz, double *t, double *dur, int *paused, char *title, size_t titlesz){
     pstate s;
@@ -981,7 +989,23 @@ static int connect_cdp(int auto_launch){
     }
     if(!ws){ fprintf(stderr,"error: target page CDP tidak ditemukan\n"); return -1; }
     int fd=ws_connect_url(ws);
-    if(fd<0){ fprintf(stderr,"error: gagal konek CDP ws %s\n",ws); free(ws); return -1; }
+    if(fd<0){
+        /* target bisa basi (page baru reload/restart): coba ulang, lalu rescan port */
+        for(int i=0;i<6 && fd<0;i++){
+            sleep_ms(250);
+            int p=get_port(); if(p<=0) break;
+            char *w2=find_ws_url(p); if(!w2) continue;
+            fd=ws_connect_url(w2); free(w2);
+        }
+        if(fd<0){
+            int p2=scan_for_port();
+            if(p2>0){ write_cache_port(p2); g_port=p2;
+                char *w3=find_ws_url(p2);
+                if(w3){ fd=ws_connect_url(w3); free(w3); }
+            }
+        }
+        if(fd<0){ fprintf(stderr,"error: gagal konek CDP ws %s\n",ws); free(ws); return -1; }
+    }
     free(ws);
     TMARK("ws_connect");
     return fd;
@@ -1078,9 +1102,10 @@ static int cmd_status(int fd){
     if(read_state(fd,&s)<0){
         fprintf(stderr,"error: gagal baca status\n"); return 1;
     }
-    printf("vid=%s t=%.1f dur=%.1f paused=%s loop=%s vis=%s rs=%d title=%s\n",
+    printf("vid=%s t=%.1f dur=%.1f paused=%s loop=%s vis=%s rs=%d hash=%s muted=%s title=%s\n",
         s.vid, s.t, s.dur, (s.paused==1?"true":(s.paused==0?"false":"unknown")),
-        (s.loop==1?"true":(s.loop==0?"false":"unknown")), s.vis, s.rs, s.title);
+        (s.loop==1?"true":(s.loop==0?"false":"unknown")), s.vis, s.rs,
+        s.hash[0]?s.hash:"?", (s.muted==1?"true":(s.muted==0?"false":"?")), s.title);
     if(strcmp(s.vis,"visible")!=0)
         fprintf(stderr,"[tvplay] webview %s (app minimize?) -> jalankan 'tvplay ensure'\n", s.vis[0]?s.vis:"unknown");
     return 0;
@@ -1172,9 +1197,9 @@ static int cmd_play(int *fdp, int *portp, const char *query){
        Catatan: hash change bisa memicu pemilih profil pada beberapa kondisi,
        jadi kita tangani picker lagi kalau muncul. */
     char *hash = eval_value(fd, "location.hash||''", 3000);
-    int on_watch = (hash && strstr(hash,"watch")!=NULL);
+    int hash_watch = (hash && strstr(hash,"watch")!=NULL);
     if(hash) free(hash);
-    if(!on_watch){
+    if(!hash_watch){
         char hrefexpr[512];
         snprintf(hrefexpr,sizeof(hrefexpr), "(function(){try{location.hash='#/watch?v=%s'; return 'set';}catch(e){return String(e);}})()", id);
         char *r3 = eval_value(fd, hrefexpr, 3000); if(r3) free(r3);
@@ -1202,7 +1227,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         if(s.paused!=0 && s.rs<=1 && try_confirm_play(fd)){ sleep_ms(500); read_state(fd,&s); }
         if(getenv("TVPLAY_DEBUG") || i==0)
             fprintf(stderr,"[tvplay] tick %d vid=%s t=%.1f dur=%.1f paused=%s rs=%d\n", i, s.vid, s.t, s.dur, (s.paused==1?"true":(s.paused==0?"false":"unknown")), s.rs);
-        if(!strcmp(s.vid,id) && s.dur>60.0 && s.paused==0 && (s.t>0.2 || s.rs>=2)){
+        if(on_watch(&s) && !strcmp(s.vid,id) && s.dur>60.0 && s.paused==0 && (s.t>0.2 || s.rs>=2)){
             if(prev_t>=0 && s.t-prev_t>0.15){ delta=s.t-prev_t; good=1; break; }  /* sudah terbukti maju */
             prev_t=s.t; good=1;   /* kandidat: butuh 1 sampel lagi */
         }
@@ -1214,9 +1239,9 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         good=0;
         t1=s.t; sleep_ms(400); read_state(fd,&s);
         delta=s.t-t1;
-        if(delta>0.2 && s.paused==0 && !strcmp(s.vid,id) && s.dur>60.0){
+        if(delta>0.2 && s.paused==0 && !strcmp(s.vid,id) && s.dur>60.0 && on_watch(&s)){
             good=1;
-        } else if(s.paused==0 && s.rs>=2 && !strcmp(s.vid,id) && s.dur>60.0){
+        } else if(s.paused==0 && s.rs>=2 && !strcmp(s.vid,id) && s.dur>60.0 && on_watch(&s)){
             double tbase=s.t;
             sleep_ms(700); read_state(fd,&s);
             delta += (s.t-tbase);
@@ -1232,7 +1257,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
                     if(read_state(fd,&s)<0) continue;
                     if(getenv("TVPLAY_DEBUG"))
                         fprintf(stderr,"[tvplay] retry tick %d t=%.1f dur=%.1f rs=%d paused=%s\n", i, s.t, s.dur, s.rs, (s.paused==1?"true":(s.paused==0?"false":"unknown")));
-                    if(!strcmp(s.vid,id) && s.dur>60.0 && s.paused==0 && (s.t>0.2 || s.rs>=2)){
+                    if(on_watch(&s) && !strcmp(s.vid,id) && s.dur>60.0 && s.paused==0 && (s.t>0.2 || s.rs>=2)){
                         if(prev2>=0 && s.t-prev2>0.15){ delta=s.t-prev2; good=1; break; }
                         prev2=s.t; good=1;
                     }
@@ -1245,12 +1270,21 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         }
     }
 
+    if((!good || delta<=0.15) && !on_watch(&s)){
+        fprintf(stderr,"[tvplay] masih di beranda/preview (hash=%s) -> paksa ke depan\n", s.hash[0]?s.hash:"?");
+        double pos0 = (s.dur>1.0 && s.t>1.0)? s.t : 0.0;
+        if(recover_foreground(&fd,portp,id,pos0)==0){
+            double tb=s.t; sleep_ms(600); read_state(fd,&s); delta=s.t-tb;
+            good = (on_watch(&s) && !strcmp(s.vid,id) && s.dur>60.0 && delta>0.15 && s.paused==0);
+        }
+    }
+
     int loop_rc = apply_loop(fd, OPT_LOOP);
     if(loop_rc==0 && OPT_LOOP>=0) write_small_file(LOOP_PATH, OPT_LOOP?"1":"0");
     int loop_now = (loop_rc==0) ? (OPT_LOOP>=0?OPT_LOOP:saved_loop()) : s.loop;
     write_small_file(LAST_VID_PATH,id);
 
-    int ok = (good && !strcmp(s.vid,id) && s.dur>60.0 && delta>0.15 && s.paused==0);
+    int ok = (good && on_watch(&s) && !strcmp(s.vid,id) && s.dur>60.0 && delta>0.15 && s.paused==0);
 
     /* deteksi "audio-only" (layar di beranda, suara tetap jalan):
        waktu maju tapi jumlah frame video tidak bertambah = video tidak tampil.
@@ -1306,6 +1340,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         if(s.dur<=60.0) fprintf(stderr,"warn: dur<=60 (mungkin iklan/preroll)\n");
         if(delta<=0.3) fprintf(stderr,"warn: posisi tidak maju (delta=%.1f) — cek 'tvplay status' / 'tvplay ensure'\n", delta);
         if(s.paused!=0) fprintf(stderr,"warn: paused=%d\n", s.paused);
+        if(!on_watch(&s)) fprintf(stderr,"warn: bukan halaman watch (hash=%s)\n", s.hash[0]?s.hash:"?");
     }
     *fdp=fd;
     free(id);
@@ -1514,7 +1549,9 @@ static int cmd_ensure(int *fdp){
         (s.paused==1?"true":(s.paused==0?"false":"unknown")),
         (s.loop==1?"true":(s.loop==0?"false":"unknown")));
     *fdp=fd;
-    return (delta>0.3)?0:4;
+    if(delta>0.3 && !on_watch(&s))
+        fprintf(stderr,"[tvplay] belum di halaman watch (hash=%s)\n", s.hash[0]?s.hash:"?");
+    return (delta>0.3 && on_watch(&s))?0:4;
 }
 
 /* paksa tampil ke depan: kill + launch ulang + restore posisi (manual) */
@@ -1551,7 +1588,28 @@ static int load_at(int fd, const char *id, double pos){
     if(!r) return -1;
     int ok=(strstr(r,"\"ok\":false")==NULL);
     free(r);
-    return ok?0:-1;
+    if(!ok) return -1;
+
+    /* pastikan benar-benar di halaman watch, bukan beranda + preview thumbnail */
+    char *h=eval_value(fd,"location.hash||''",3000);
+    int okw=(h && strstr(h,"watch")!=NULL);
+    if(h) free(h);
+    if(!okw){
+        char ne[256];
+        snprintf(ne,sizeof(ne),"(function(){try{location.hash='#/watch?v=%s';return 'set';}catch(e){return String(e);}})()", id);
+        char *r2=eval_value(fd,ne,3000); if(r2) free(r2);
+        sleep_ms(500);
+        if(picker_visible_cdp(fd)){
+            try_select_profile(fd);
+            sleep_ms(800);
+            char *r3=eval_value(fd,expr,4000); if(r3) free(r3);
+            if(try_confirm_play(fd)) sleep_ms(300);
+        }
+        h=eval_value(fd,"location.hash||''",3000);
+        okw=(h && strstr(h,"watch")!=NULL);
+        if(h) free(h);
+    }
+    return okw?0:-1;
 }
 
 static volatile sig_atomic_t g_stop=0;
@@ -1651,7 +1709,7 @@ static int cmd_watch(int *fdp, int *portp, int interval_s){
             fprintf(stderr,"[watch] webview hidden (minimize) -> wake\n");
             if(wake_screen(&fd,portp)==0) ensure_youtube_page(&fd);
             skip_prev=1; repairs++;
-        } else if(looks_like_video_id(st.vid) && st.dur>1.0){
+        } else if(looks_like_video_id(st.vid) && st.dur>1.0 && on_watch(&st)){
             strncpy(lastid,st.vid,sizeof(lastid)-1);
             if(st.paused==0 && st.t>0.5){
                 lastpos=st.t;
@@ -1686,7 +1744,8 @@ static int cmd_watch(int *fdp, int *portp, int interval_s){
                 if(read_small_file(LAST_VID_PATH,lastid,sizeof(lastid)) && !looks_like_video_id(lastid)) lastid[0]=0;
             }
             if(looks_like_video_id(lastid)){
-                fprintf(stderr,"[watch] video hilang (halaman reset ke beranda) -> muat ulang %s @ %.1f\n", lastid, lastpos);
+                fprintf(stderr,"[watch] tidak di halaman watch (hash=%s) -> muat ulang %s @ %.1f\n",
+                    st.hash[0]?st.hash:"?", lastid, lastpos);
                 if(load_at(fd,lastid,lastpos)!=0){
                     fprintf(stderr,"[watch] muat ulang gagal, coba front...\n");
                     recover_foreground(&fd,portp,lastid,lastpos);
