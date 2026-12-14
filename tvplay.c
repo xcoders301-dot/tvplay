@@ -106,6 +106,22 @@ static char *http_get(const char *host,int port,const char *path){
     char *out=strdup(body); free(buf); return out;
 }
 
+static char *http_get_auth(const char *host,int port,const char *path,const char *auth_header){
+    int fd=connect_tcp(host,port,1500); if(fd<0) return NULL;
+    char req[1600];
+    if(auth_header && *auth_header)
+        snprintf(req,sizeof(req),"GET %s HTTP/1.1\r\nHost: %s:%d\r\nAuthorization: %s\r\nConnection: close\r\n\r\n",path,host,port,auth_header);
+    else
+        snprintf(req,sizeof(req),"GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",path,host,port);
+    if(send_all(fd,req,strlen(req))<0){ close(fd); return NULL; }
+    char *buf=recv_http_all(fd,16384,NULL);
+    close(fd);
+    if(!buf) return NULL;
+    char *body=strstr(buf,"\r\n\r\n"); if(!body){ free(buf); return NULL; }
+    body+=4;
+    char *out=strdup(body); free(buf); return out;
+}
+
 static int http_post(const char *host,int port,const char *path,const char *auth_header){
     int fd=connect_tcp(host,port,4000); if(fd<0) return -1;
     char req[1024];
@@ -739,6 +755,25 @@ static int launch_tizenbrew(void){
     return -1;
 }
 
+/* status tampil app menurut REST TV.
+   1 = visible, 0 = running tapi di background (mis. layar Beranda), -1 = tidak diketahui */
+static int app_visible_rest(void){
+    char *tok = read_token();
+    if(!tok) return -1;
+    char auth[1200]; snprintf(auth,sizeof(auth),"Bearer %s", tok); free(tok);
+    char path[256]; snprintf(path,sizeof(path),"/api/v2/applications/%s", APP_ID);
+    char *body = http_get_auth(TV_HOST, 8001, path, auth);
+    if(!body) return -1;
+    int running=0, visible=0, known=0;
+    const char *r=strstr(body,"\"running\":");
+    if(r){ running = (strncmp(r+10,"true",4)==0); known=1; }
+    const char *v=strstr(body,"\"visible\":");
+    if(v){ visible = (strncmp(v+10,"true",4)==0); known=1; }
+    free(body);
+    if(!known || !running) return -1;
+    return visible ? 1 : 0;
+}
+
 static int ws_has_youtube(int port){
     char *lst=http_get(TV_HOST,port,"/json/list"); if(!lst) return 0;
     int ok = (strstr(lst,"youtube.com")!=NULL && strstr(lst,"\"page\"")!=NULL);
@@ -925,16 +960,22 @@ static int page_visible_try(int fd){
     return vis;
 }
 
-/* kalau webview hidden (app di-minimize), launch TizenBrew lalu tunggu visible */
+/* kalau webview hidden ATAU app di background (layar Beranda, audio tetap jalan),
+   launch TizenBrew lalu tunggu benar-benar tampil.
+   Catatan: document.visibilityState di Tizen tetap "visible" walau app di background,
+   jadi REST `visible` dipakai sebagai sumber kebenaran. */
 static int wake_screen(int *fdp, int *portp){
     int st=page_visible_try(*fdp);
-    if(st==1) return 0;
-    fprintf(stderr,"[tvplay] webview hidden (minimize) -> launch TizenBrew\n");
+    int rv=app_visible_rest();
+    if(st==1 && rv!=0) return 0;
+    if(rv==0) fprintf(stderr,"[tvplay] app di background (REST visible=false) -> bawa ke depan\n");
+    else fprintf(stderr,"[tvplay] webview hidden (minimize) -> launch TizenBrew\n");
     if(launch_tizenbrew()!=0) return -1;
     for(int i=0;i<50;i++){
         sleep_ms(160);
         st=page_visible_try(*fdp);
-        if(st==1){ fprintf(stderr,"[tvplay] visible lagi (%d ms)\n", (i+1)*160); return 0; }
+        rv=app_visible_rest();
+        if(st==1 && rv!=0){ fprintf(stderr,"[tvplay] visible lagi (%d ms)\n", (i+1)*160); return 0; }
         if(st<0 && (i%5)==4){ if(reconnect_cdp(fdp,portp)!=0 && portp) *portp=0; }
     }
     fprintf(stderr,"[tvplay] gagal membuat webview visible\n");
