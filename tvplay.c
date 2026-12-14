@@ -703,6 +703,9 @@ typedef struct {
 } pstate;
 
 /* satu roundtrip CDP: visibilitas webview + status player + loop */
+/* open_watch terakhir memakai reload halaman? (reload -> perlu cek layer video) */
+static int g_last_open_reload = 0;
+
 static int read_state(int fd, pstate *s){
     if(!s) return -1;
     memset(s,0,sizeof(*s));
@@ -1279,7 +1282,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
 
     /* verifikasi adaptif: berhenti begitu yakin sudah main (bukan 5x sleep 2s) */
     pstate s; memset(&s,0,sizeof(s));
-    int recovered=pre_opened;   /* true kalau sempat reload/relaunch -> perlu cek stabilitas */
+    int recovered=(pre_opened && g_last_open_reload); /* reload/relaunch -> perlu cek layer & stabilitas */
     const int waits[8]={0,180,300,450,650,850,1100,1400};
     double t1=0, prev_t=-1; int good=0; double delta=0;
     for(int i=0;i<8;i++){
@@ -1735,11 +1738,67 @@ static int load_at(int fd, const char *id, double pos){
    ke #/), dan loadVideoById saat UI di beranda hanya memutar audio tanpa video.
    Jalan murah yang terbukti: reload dokumen dengan URL #/watch?v=<id> (app
    TizenBrew TIDAK di-restart), lalu panggil loadVideoById. */
+/* Buka halaman watch TANPA reload halaman: mulai video di beranda (kartu
+   preview), lalu klik kartu itu -> aplikasi melakukan navigasi internal ke
+   halaman watch. Tanpa splash YouTube, dan layer video langsung terpasang
+   (tidak ada layar hitam). */
+static int open_watch_native(int fd, const char *id, double pos){
+    char suffix[48]; suffix[0]=0;
+    if(pos>1.0) snprintf(suffix,sizeof(suffix),",startSeconds:%.1f",pos);
+    char expr[768];
+    snprintf(expr,sizeof(expr),
+        "(function(){try{var g=window._yttv&&window._yttv.Gn;"
+        "if(!g||typeof g.loadVideoById!=='function')return 'noplayer';"
+        "g.loadVideoById({videoId:'%s'%s});if(g.playVideo)g.playVideo();return 'ok';}"
+        "catch(e){return 'err:'+String(e).slice(0,80);}})()", id, suffix);
+    char *r=eval_value(fd,expr,4000);
+    if(!r || strcmp(r,"ok")!=0){ if(r) free(r); return -1; }
+    free(r);
+
+    /* tunggu kartu preview video target muncul (video sudah mulai memutar) */
+    int x=0,y=0;
+    for(int i=0;i<16;i++){
+        sleep_ms(300);
+        char *c=eval_value(fd,
+            "(function(){try{var g=window._yttv&&window._yttv.Gn;"
+            "var vd=g&&g.getVideoData?g.getVideoData().video_id:'';"
+            "if(vd&&vd!=='%s')return '';}catch(e){}"
+            "var sels=['ytlr-playback-preview','ytlr-thumbnail-overlay-resume-playback-renderer'];"
+            "for(var i=0;i<sels.length;i++){var e=document.querySelector(sels[i]);if(!e)continue;"
+            "var r=e.getBoundingClientRect();if(r.width<200||r.height<150)continue;"
+            "return JSON.stringify({x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)});}"
+            "return '';})()", id, 1500);
+        if(c){
+            const char *px=strstr(c,"\"x\":"); const char *py=strstr(c,"\"y\":");
+            if(px) x=atoi(px+4);
+            if(py) y=atoi(py+4);
+            free(c);
+            if(x>0 && y>0) break;
+        }
+    }
+    if(x<=0 || y<=0) return -2;
+
+    fprintf(stderr,"[tvplay] klik kartu preview (%d,%d) -> navigasi watch tanpa reload\n", x, y);
+    cdp_tap(fd,x,y);
+    for(int i=0;i<20;i++){
+        sleep_ms(250);
+        pstate s; memset(&s,0,sizeof(s));
+        if(read_state(fd,&s)==0 && watch_visible(&s) && !strcmp(s.vid,id)) return 0;
+    }
+    return -3;
+}
+
 static int open_watch(int fd, const char *id, double pos){
     char expr[512];
     snprintf(expr,sizeof(expr),
         "(function(){try{history.replaceState(null,'','#/watch?v=%s');location.reload();return 'reload';}"
         "catch(e){return String(e);}})()", id);
+    g_last_open_reload=0;
+    if(open_watch_native(fd,id,pos)==0){
+        fprintf(stderr,"[tvplay] halaman watch dibuka via kartu preview (tanpa reload, tanpa splash)\n");
+        return 0;
+    }
+    g_last_open_reload=1;
     fprintf(stderr,"[tvplay] buka halaman watch via reload (tanpa restart app)\n");
     char *r=eval_value(fd,expr,2500); if(r) free(r);
 
