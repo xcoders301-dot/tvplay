@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.0.4 — 2026-12-14
+
+### Perbaikan
+
+- **Klip pendek tidak lagi dianggap gagal.** Verifikasi `play` dulu mensyaratkan
+  `dur>60` untuk membedakan preview thumbnail di beranda. Padahal preview sudah
+  tertutup oleh `on_watch`/`watch_visible` + `muted`. Akibatnya video sah yang
+  cuma 7,9 detik (mis. "suara merpati") dilaporkan `OK=false`, memicu retry,
+  pembuangan cache, dan jalur recovery yang tidak perlu.
+- Kriteria baru: durasi hanya harus terbaca (`dur>1`), route watch benar, vid
+  cocok, `paused==0`, tidak muted, dan `readyState>=2` atau `t>0.2`. Untuk video
+  yang di-loop, `t` yang mundur saat reset ke 0 tidak lagi dianggap kegagalan.
+- Berlaku konsisten di `play`, `front`, dan `watch`.
+
 ## v1.0.3 — 2026-12-14
 
 Build final hasil audit source `tvplay.c`. Branch kerja `candidate/hardening`

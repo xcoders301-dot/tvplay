@@ -1102,6 +1102,16 @@ static int on_watch(const pstate *s){ return s && strstr(s->hash,"watch")!=NULL;
 /* route watch DAN elemen YTLR-WATCH benar-benar terpasang di layar */
 static int watch_visible(const pstate *s){ return on_watch(s) && s->wt!=0; }
 
+/* Video pendek (klip beberapa detik) bukan iklan/preroll: durasi kecil tidak
+   boleh dianggap gagal selama route watch benar, video cocok, tidak paused,
+   dan pemutar jelas siap/berjalan. Dulu dur>60 dipakai untuk membedakan preview
+   thumbnail di beranda, padahal preview sudah tertutup oleh on_watch + muted. */
+static int dur_valid(double d){ return d>1.0; }
+static int playing_short(const pstate *s, const char *id){
+    return watch_visible(s) && !strcmp(s->vid,id) && dur_valid(s->dur) &&
+           s->paused==0 && s->muted!=1 && (s->rs>=2 || s->t>0.2);
+}
+
 static int get_status(int fd, char *vid, size_t vidsz, double *t, double *dur, int *paused, char *title, size_t titlesz){
     pstate s;
     if(read_state(fd,&s)<0) return -1;
@@ -1681,7 +1691,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         if(s.paused!=0 && s.rs<=1 && try_confirm_play(fd)){ sleep_ms(500); read_state(fd,&s); }
         if(getenv("TVPLAY_DEBUG") || i==0)
             fprintf(stderr,"[tvplay] tick %d vid=%s t=%.1f dur=%.1f paused=%s rs=%d\n", i, s.vid, s.t, s.dur, (s.paused==1?"true":(s.paused==0?"false":"unknown")), s.rs);
-        if(on_watch(&s) && !strcmp(s.vid,id) && s.dur>60.0 && s.paused==0 && (s.t>0.2 || s.rs>=2)){
+        if(on_watch(&s) && !strcmp(s.vid,id) && dur_valid(s.dur) && s.paused==0 && (s.t>0.2 || s.rs>=2)){
             if(prev_t>=0 && s.t-prev_t>0.15){ delta=s.t-prev_t; good=1; break; }  /* sudah terbukti maju */
             prev_t=s.t; good=1;   /* kandidat: butuh 1 sampel lagi */
         }
@@ -1693,16 +1703,19 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         good=0;
         t1=s.t; sleep_ms(400); read_state(fd,&s);
         delta=s.t-t1;
-        if(delta>0.2 && s.paused==0 && !strcmp(s.vid,id) && s.dur>60.0 && on_watch(&s)){
+        if(delta>0.2 && s.paused==0 && !strcmp(s.vid,id) && dur_valid(s.dur) && on_watch(&s)){
             good=1;
-        } else if(s.paused==0 && s.rs>=2 && !strcmp(s.vid,id) && s.dur>60.0 && on_watch(&s)){
+        } else if(s.paused==0 && s.rs>=2 && !strcmp(s.vid,id) && dur_valid(s.dur) && on_watch(&s)){
             double tbase=s.t;
             sleep_ms(700); read_state(fd,&s);
             delta += (s.t-tbase);
             if(delta>0.2 && s.paused==0) good=1;
         }
+        /* klip pendek yang di-loop: t bisa mundur saat reset ke 0, jadi bukti
+           "sedang main" cukup dari route watch + readyState, bukan delta. */
+        if(!good && playing_short(&s,id)) good=1;
         /* masih macet (cued / rs=0 / dur=0): recovery reload sekali */
-        if(!good && (s.paused==1 || s.rs<=1 || s.dur<60.0) && strcmp(s.vis,"visible")==0){
+        if(!good && (s.paused==1 || s.rs<=1 || !dur_valid(s.dur)) && strcmp(s.vis,"visible")==0){
             if(recover_reload(fd,id)==0){
                 recovered=1;   /* reload -> jalankan cek layer + stabilitas di bawah */
                 double prev2=-1; good=0; delta=0;
@@ -1712,7 +1725,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
                     if(read_state(fd,&s)<0) continue;
                     if(getenv("TVPLAY_DEBUG"))
                         fprintf(stderr,"[tvplay] retry tick %d t=%.1f dur=%.1f rs=%d paused=%s\n", i, s.t, s.dur, s.rs, (s.paused==1?"true":(s.paused==0?"false":"unknown")));
-                    if(on_watch(&s) && !strcmp(s.vid,id) && s.dur>60.0 && s.paused==0 && (s.t>0.2 || s.rs>=2)){
+                    if(on_watch(&s) && !strcmp(s.vid,id) && dur_valid(s.dur) && s.paused==0 && (s.t>0.2 || s.rs>=2)){
                         if(prev2>=0 && s.t-prev2>0.15){ delta=s.t-prev2; good=1; break; }
                         prev2=s.t; good=1;
                     }
@@ -1720,6 +1733,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
                 if(!(good && delta>0.15)){
                     good=0; t1=s.t; sleep_ms(500); read_state(fd,&s); delta=s.t-t1;
                     if(delta>0.15 && s.paused==0 && !strcmp(s.vid,id)) good=1;
+                    if(!good && playing_short(&s,id)) good=1;
                 }
             }
         }
@@ -1760,7 +1774,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
             if(recover_foreground(&fd,portp,id,posr)==0){
                 recovered=1;
                 double tb=s.t; sleep_ms(700); read_state(fd,&s); delta=s.t-tb;
-                good=(watch_visible(&s) && !strcmp(s.vid,id) && s.dur>60.0 && delta>0.15 && s.paused==0);
+                good=(playing_short(&s,id) && (delta>0.15 || s.dur<=60.0));
             }
         }
     }
@@ -1786,7 +1800,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
                 if(s.t-tb>0.15) break;
             }
             delta=s.t-tb;
-            good=(s.paused==0 && !strcmp(s.vid,id) && s.dur>60.0);
+            good=playing_short(&s,id);
             plane=plane_visible(fd,&ppos);
         }
         if(plane==0)
@@ -1798,7 +1812,9 @@ static int cmd_play(int *fdp, int *portp, const char *query){
     int loop_now = (loop_rc==0) ? (OPT_LOOP>=0?OPT_LOOP:saved_loop()) : s.loop;
     write_small_file(LAST_VID_PATH,id);
 
-    int ok = (good && watch_visible(&s) && !strcmp(s.vid,id) && s.dur>60.0 && delta>0.15 && s.paused==0 && s.muted!=1);
+    /* Video pendek sah: yang penting route watch + vid cocok + playing.
+       delta>0 tetap disyaratkan untuk video panjang; klip loop bisa mundur. */
+    int ok = (good && playing_short(&s,id) && (delta>0.15 || s.dur<=60.0));
 
     /* loop bisa ter-reset oleh restart/reload saat recovery: pastikan sekali lagi */
     if((OPT_LOOP==1 || (OPT_LOOP<0 && saved_loop()==1)) && s.loop!=1){
@@ -1870,7 +1886,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
             cache_drop_query(g_cache_used_for);
         }
         if(strcmp(s.vid,id)!=0) fprintf(stderr,"warn: vid mismatch (got %s expected %s)\n", s.vid, id);
-        if(s.dur<=60.0) fprintf(stderr,"warn: dur<=60 (mungkin iklan/preroll)\n");
+        if(!dur_valid(s.dur)) fprintf(stderr,"warn: durasi belum terbaca (dur=%.1f)\n", s.dur);
         if(delta<=0.3) fprintf(stderr,"warn: posisi tidak maju (delta=%.1f) — cek 'tvplay status' / 'tvplay ensure'\n", delta);
         if(s.paused!=0) fprintf(stderr,"warn: paused=%d\n", s.paused);
         if(!on_watch(&s)) fprintf(stderr,"warn: bukan halaman watch (hash=%s)\n", s.hash[0]?s.hash:"?");
@@ -2092,7 +2108,8 @@ static int cmd_front(int *fdp, int *portp){
     for(int i=0;i<10;i++){
         sleep_ms(300);
         if(read_state(*fdp,&s)<0) continue;
-        if(on_watch(&s) && !strcmp(s.vid,id) && s.paused==0 && s.dur>60.0 && s.t-tbase>0.15){
+        if(on_watch(&s) && !strcmp(s.vid,id) && s.paused==0 && dur_valid(s.dur) && s.muted!=1 &&
+           (s.t-tbase>0.15 || (s.dur<=60.0 && s.rs>=2))){
             good=1; break;
         }
     }
@@ -2906,7 +2923,7 @@ static int cmd_watch(int *fdp, int *portp, int interval_s){
                 if(read_small_file(LAST_VID_PATH,lastid,sizeof(lastid)) && !looks_like_video_id(lastid)) lastid[0]=0;
             }
             if(looks_like_video_id(lastid)){
-                int healthy = (st.paused==0 && st.t>0.5 && st.dur>60.0 && st.muted!=1 && !strcmp(st.vid,lastid));
+                int healthy = (st.paused==0 && st.t>0.5 && dur_valid(st.dur) && st.muted!=1 && !strcmp(st.vid,lastid));
                 if(healthy){
                     /* Pemutar sehat tapi route bukan watch: JANGAN menulis
                        location.hash (YouTube TV mengabaikannya dan bisa memutar
