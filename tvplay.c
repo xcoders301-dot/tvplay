@@ -2652,8 +2652,9 @@ static int pick_result_any(int fd, int tries, int delay_ms, char *outid, size_t 
 }
 
 static int wait_watch_any(int fd){
-    for(int i=0;i<24;i++){
-        sleep_ms(220);
+    /* Poll cepat agar reaksi setelah klik kartu lebih sat-set (dulu 24x220ms). */
+    for(int i=0;i<40;i++){
+        sleep_ms(120);
         pstate s; memset(&s,0,sizeof(s));
         if(read_state(fd,&s)==0 && watch_visible(&s)) return 0;
     }
@@ -2688,7 +2689,10 @@ static int open_watch_search(int fd, const char *id, const char *query){
            Hasil pencarian YouTube TV baru ter-render ~3-4 detik setelah
            submit, jadi tunggu sampai ~10 detik sebelum menyerah. */
         char gotid[16]={0};
-        if(pick_result_any(fd,25,400,gotid,sizeof(gotid))>=0 && wait_watch_any(fd)==0){
+        /* Poll cepat: hasil biasanya muncul ~1-3s setelah submit. Interval 120ms
+           (dulu 400ms) supaya klik terjadi segera setelah kartu ter-render, tanpa
+           memangkas window total (~7.2s). */
+        if(pick_result_any(fd,60,120,gotid,sizeof(gotid))>=0 && wait_watch_any(fd)==0){
             pstate st; memset(&st,0,sizeof(st));
             if(read_state(fd,&st)==0 && on_watch(&st) && st.vid[0])
                 snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",st.vid);
@@ -2703,10 +2707,10 @@ static int open_watch_search(int fd, const char *id, const char *query){
             if(kb_fetch(fd,kbmap,sizeof(kbmap))==0 && kb_has(kbmap,"TELUSURI")){
                 fprintf(stderr,"[tvplay] belum ada hasil -> tekan TELUSURI (submit pencarian)\n");
                 g_tap_site="TELUSURI"; kb_tap_mode(fd,kbmap,"TELUSURI",0);
-                sleep_ms(600);
+                sleep_ms(300);
             }
         }
-        if(pick_result_any(fd,15,400,gotid,sizeof(gotid))>=0 && wait_watch_any(fd)==0){
+        if(pick_result_any(fd,30,120,gotid,sizeof(gotid))>=0 && wait_watch_any(fd)==0){
             pstate st; memset(&st,0,sizeof(st));
             if(read_state(fd,&st)==0 && on_watch(&st) && st.vid[0])
                 snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",st.vid);
