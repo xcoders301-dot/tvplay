@@ -1260,7 +1260,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
 
     /* verifikasi adaptif: berhenti begitu yakin sudah main (bukan 5x sleep 2s) */
     pstate s; memset(&s,0,sizeof(s));
-    int recovered=0;   /* true kalau sempat reload/relaunch -> perlu cek stabilitas */
+    int recovered=pre_opened;   /* true kalau sempat reload/relaunch -> perlu cek stabilitas */
     const int waits[8]={0,180,300,450,650,850,1100,1400};
     double t1=0, prev_t=-1; int good=0; double delta=0;
     for(int i=0;i<8;i++){
@@ -1355,7 +1355,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
        halaman di-reload ke route watch, termasuk cold start). Perbaikan murahnya
        bukan relaunch app: panggil loadVideoById sekali lagi di posisi yang sama;
        pipeline video dibuat ulang dan gambar langsung tampil. */
-    if(good){
+    if(good && recovered){   /* black+audio hanya terjadi setelah halaman di-reload */
         double ppos=s.t;
         int plane=plane_visible(fd,&ppos);
         for(int i=0;i<2 && (plane==0 || plane==-2);i++){
