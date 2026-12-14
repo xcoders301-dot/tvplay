@@ -1270,12 +1270,21 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         }
     }
 
-    if((!good || delta<=0.15) && !on_watch(&s)){
-        fprintf(stderr,"[tvplay] masih di beranda/preview (hash=%s) -> paksa ke depan\n", s.hash[0]?s.hash:"?");
+    if(!on_watch(&s)){
         double pos0 = (s.dur>1.0 && s.t>1.0)? s.t : 0.0;
-        if(recover_foreground(&fd,portp,id,pos0)==0){
-            double tb=s.t; sleep_ms(600); read_state(fd,&s); delta=s.t-tb;
-            good = (on_watch(&s) && !strcmp(s.vid,id) && s.dur>60.0 && delta>0.15 && s.paused==0);
+        fprintf(stderr,"[tvplay] belum di route watch (hash=%s) -> navigasi murah\n", s.hash[0]?s.hash:"?");
+        /* murah: set route watch + load ulang. Jangan relaunch kalau tidak perlu. */
+        if(load_at(fd,id,pos0)==0){
+            double tb=s.t; sleep_ms(600); read_state(fd,&s);
+            if(s.t-tb>0.15 && s.paused==0 && !strcmp(s.vid,id)){ delta=s.t-tb; good=1; }
+        }
+        /* relaunch hanya last resort: video benar-benar tidak sehat */
+        if(!good && (s.paused!=0 || s.rs<=1 || s.dur<60.0 || !strcmp(s.vid,id)!=0)){
+            fprintf(stderr,"[tvplay] navigasi murah gagal -> relaunch (last resort)\n");
+            if(recover_foreground(&fd,portp,id,pos0)==0){
+                double tb=s.t; sleep_ms(600); read_state(fd,&s); delta=s.t-tb;
+                good=(!strcmp(s.vid,id) && s.dur>60.0 && delta>0.15 && s.paused==0);
+            }
         }
     }
 
@@ -1284,7 +1293,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
     int loop_now = (loop_rc==0) ? (OPT_LOOP>=0?OPT_LOOP:saved_loop()) : s.loop;
     write_small_file(LAST_VID_PATH,id);
 
-    int ok = (good && on_watch(&s) && !strcmp(s.vid,id) && s.dur>60.0 && delta>0.15 && s.paused==0);
+    int ok = (good && !strcmp(s.vid,id) && s.dur>60.0 && delta>0.15 && s.paused==0 && s.muted!=1);
 
     /* deteksi "audio-only" (layar di beranda, suara tetap jalan):
        waktu maju tapi jumlah frame video tidak bertambah = video tidak tampil.
@@ -1761,17 +1770,27 @@ static int cmd_watch(int *fdp, int *portp, int interval_s){
                 if(read_small_file(LAST_VID_PATH,lastid,sizeof(lastid)) && !looks_like_video_id(lastid)) lastid[0]=0;
             }
             if(looks_like_video_id(lastid)){
-                fprintf(stderr,"[watch] tidak di halaman watch (hash=%s) -> muat ulang %s @ %.1f\n",
-                    st.hash[0]?st.hash:"?", lastid, lastpos);
-                if(load_at(fd,lastid,lastpos)!=0){
-                    fprintf(stderr,"[watch] muat ulang gagal, coba front...\n");
-                    recover_foreground(&fd,portp,lastid,lastpos);
+                int healthy = (st.paused==0 && st.t>0.5 && st.dur>60.0 && st.muted!=1 && !strcmp(st.vid,lastid));
+                if(healthy){
+                    /* pemutar masih jalan normal, cuma route-nya aneh: arahkan murah */
+                    fprintf(stderr,"[watch] route bukan watch (hash=%s) tapi pemutar sehat -> arahkan route\n", st.hash[0]?st.hash:"?");
+                    char ne[256];
+                    snprintf(ne,sizeof(ne),"(function(){try{if(location.hash.indexOf('watch')<0)location.hash='#/watch?v=%s';return 'set';}catch(e){return String(e);}})()", lastid);
+                    char *r2=eval_value(fd,ne,3000); if(r2) free(r2);
+                    if(saved_loop()==1 && st.loop!=1) apply_loop(fd,1);
                 } else {
-                    if(try_confirm_play(fd)) sleep_ms(300);
-                    if(picker_visible_cdp(fd)){ try_select_profile(fd); sleep_ms(500); }
+                    fprintf(stderr,"[watch] tidak di halaman watch (hash=%s) -> muat ulang %s @ %.1f\n",
+                        st.hash[0]?st.hash:"?", lastid, lastpos);
+                    if(load_at(fd,lastid,lastpos)!=0){
+                        fprintf(stderr,"[watch] muat ulang gagal, coba front...\n");
+                        recover_foreground(&fd,portp,lastid,lastpos);
+                    } else {
+                        if(try_confirm_play(fd)) sleep_ms(300);
+                        if(picker_visible_cdp(fd)){ try_select_profile(fd); sleep_ms(500); }
+                    }
+                    if(saved_loop()==1) apply_loop(fd,1);
+                    skip_prev=1; repairs++;
                 }
-                if(saved_loop()==1) apply_loop(fd,1);
-                skip_prev=1; repairs++;
             }
         }
 
