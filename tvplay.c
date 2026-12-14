@@ -2620,6 +2620,20 @@ static void send_arrow_key(int fd, const char *key, const char *code, int vk){
     r=cdp_call(fd,"Input.dispatchKeyEvent",up,3000); if(r) free(r);
 }
 
+static void pick_reset_scroll(int fd){
+    /* Reset shelf scroll agar urutan hasil konsisten (menghindari index meleset saat shelf sudah tergeser). */
+    (void)eval_value(fd,
+        "(function(){try{"
+        "var ae=document.activeElement; if(ae && ae.blur) ae.blur();"
+        "var sels=['ytlr-search-shelf-renderer','#contents','.ytHorizontalListViewModelItems','ytlr-shelf-renderer'];"
+        "for(var si=0;si<sels.length;si++){var c=document.querySelectorAll(sels[si]);"
+        " for(var i=0;i<c.length;i++){var e=c[i]; if(e.scrollLeft>0) e.scrollLeft=0; if(e.scrollTop>0) e.scrollTop=0;}}"
+        "window.scrollTo(0,0); document.documentElement.scrollTop=0; document.body.scrollTop=0;"
+        "return 'ok';}catch(e){return 'err';}})()",
+        2500);
+    usleep(180000);
+}
+
 static int pick_read_layout(int fd, int want, int *n, int *idx, int *tr, int *tc, int *fi, int *fr, int *fc, int *vis, int *tx, int *ty){
     *n=*idx=*tr=*tc=*fi=*fr=*fc=0; *vis=0; *tx=*ty=0;
     char expr[3200];
