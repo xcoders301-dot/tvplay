@@ -741,6 +741,36 @@ static char *fetch_video_title(const char *id){
     return strdup(t);
 }
 
+/* Ringkas judul oEmbed jadi teks pencarian pendek: buang bagian dalam kurung
+   (mis. "(Official Video) (4K Remaster)"), sisakan huruf/angka/spasi saja dan
+   potong di batas kata. Tujuannya supaya ketikan di keyboard TV tidak panjang. */
+static void title_to_query(const char *t, char *out, size_t cap){
+    char tmp[512]; size_t j=0; int depth=0;
+    for(const char *p=t; *p && j<sizeof(tmp)-1; p++){
+        if(*p=='(' || *p=='['){ depth++; continue; }
+        if(*p==')' || *p==']'){ if(depth) depth--; continue; }
+        if(depth) continue;
+        tmp[j++]=*p;
+    }
+    tmp[j]=0;
+    char norm[512]; size_t n=0; int sp=1;
+    for(char *p=tmp; *p; p++){
+        unsigned char c=(unsigned char)*p;
+        if(isalnum(c)){ norm[n++]=(char)c; sp=0; }
+        else if(!sp){ norm[n++]=' '; sp=1; }
+    }
+    while(n && norm[n-1]==' ') n--;
+    if(n>48){
+        size_t cut=48;
+        while(cut && norm[cut-1]!=' ') cut--;
+        if(cut==0) cut=48;
+        n=cut;
+        while(n && norm[n-1]==' ') n--;
+    }
+    norm[n]=0;
+    snprintf(out,cap,"%s",norm);
+}
+
 static void sleep_ms(int ms){ struct timespec ts; ts.tv_sec=ms/1000; ts.tv_nsec=(ms%1000)*1000000L; nanosleep(&ts,NULL); }
 
 typedef struct {
@@ -1316,11 +1346,14 @@ static int cmd_play(int *fdp, int *portp, const char *query){
     fprintf(stderr,"[tvplay] videoId: %s\n", id);
     /* Untuk input berupa id/URL, ambil judulnya supaya bisa dibuka lewat
        pencarian (jalur tanpa reload/splash). Gagal ambil judul -> cari id-nya. */
-    char *title_tmp=NULL;
+    char *title_tmp=NULL, title_q[512]={0};
     const char *stext=query;
     if(looks_like_video_id(query) || extract_video_id_from_url(query)){
         title_tmp=fetch_video_title(id);
-        stext = (title_tmp && *title_tmp) ? title_tmp : id;
+        if(title_tmp && *title_tmp){
+            title_to_query(title_tmp,title_q,sizeof(title_q));
+            stext = *title_q ? title_q : title_tmp;
+        } else stext = id;
         fprintf(stderr,"[tvplay] teks pencarian: %s\n", stext);
     }
     g_query_text = stext;
@@ -2030,25 +2063,42 @@ static void key_char(int fd, char c){
    return 0 = tile sudah diklik (caller tinggal menunggu halaman watch),
           1 = selesai mengetik tapi tile belum muncul, -1 = gagal. */
 static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
-    char map[6144];
+    char map[6144], want[512];
+    expect_text(q,want,sizeof(want));
+    int wl=(int)strlen(want);
+    int dbg=getenv("TVPLAY_DEBUG")!=NULL;
+    double t0=dbg?now_ms():0.0;
     if(kb_fetch(fd,map,sizeof(map))!=0) return -1;
     if(!kb_has(map,"TELUSURI")) return -1;
     kb_clear(fd,map,sizeof(map));
     int k=0;
-    for(const char *p=q;*p;p++){
+    for(const char *p=q; *p && k<wl; p++){
         unsigned char c=(unsigned char)*p;
         char label[16]={0};
+        int digit=0;
         if(c==' ') snprintf(label,sizeof(label),"SPASI");
         else if(isalpha(c)) label[0]=(char)toupper(c);
-        else if(isdigit(c)){ key_char(fd,(char)c); sleep_ms(delay_ms); }
+        else if(isdigit(c)) digit=1;
         else continue;
-        if(label[0]){
-            if(kb_lookup(map,label,0,NULL,NULL)!=0) kb_fetch(fd,map,sizeof(map));
-            if(kb_tap_mode(fd,map,label,1)!=0) return -1;
-            sleep_ms(delay_ms);
+        int done=0;
+        for(int attempt=0; attempt<3 && !done; attempt++){
+            if(digit) key_char(fd,(char)c);
+            else{
+                if(kb_lookup(map,label,0,NULL,NULL)!=0) kb_fetch(fd,map,sizeof(map));
+                if(kb_tap_mode(fd,map,label,1)!=0) return -1;
+            }
+            sleep_ms(attempt==0?delay_ms:130);
+            done = kb_prefix_ok(fd,want,k+1);
+        }
+        if(!done){
+            char *got=searchbox_text(fd);
+            fprintf(stderr,"[tvplay] pencarian: ketukan '%s' tidak masuk (kotak '%s')\n",
+                    digit?"(angka)":label, got?got:"(null)");
+            free(got);
+            return -1;
         }
         k++;
-        if((k&1)==0){
+        if((k%3)==0){
             int x=0,y=0;
             if(find_target_tile(fd,id,1,0,&x,&y)==0){
                 fprintf(stderr,"[tvplay] tile target muncul saat mengetik (%d,%d)\n", x, y);
@@ -2056,6 +2106,12 @@ static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
                 return 0;
             }
         }
+    }
+    if(dbg){
+        char *got=searchbox_text(fd);
+        fprintf(stderr,"[tvplay] pencarian: selesai ketik %.2fs (kotak '%s', %d ketuk, jeda %d ms)\n",
+                (now_ms()-t0)/1000.0, got?got:"(null)", k, delay_ms);
+        free(got);
     }
     return 1;
 }
