@@ -2200,6 +2200,7 @@ static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
         return -1;
     }
     int k=0;
+    int have_map=1;   /* layout tombol stabil selama mengetik; refresh hanya bila tap gagal */
     for(const char *p=q; *p && k<wl; p++){
         unsigned char c=(unsigned char)*p;
         char label[16]={0};
@@ -2216,19 +2217,23 @@ static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
                 key_char(fd,(char)c);
                 sleep_ms(220);
             }else{
-                /* koordinat keyboard bisa bergeser saat panel saran berubah:
-                   ambil ulang peta tiap karakter, jangan pakai peta lama */
-                if(kb_fetch(fd,map,sizeof(map))!=0 || kb_lookup(map,label,0,NULL,NULL)!=0){
-                    if(ensure_search_open(fd)!=0) return -1;
-                    if(kb_fetch(fd,map,sizeof(map))!=0) return -1;
+                if(!have_map || kb_lookup(map,label,0,NULL,NULL)!=0){
+                    if(kb_fetch(fd,map,sizeof(map))!=0 || !kb_has(map,"TELUSURI")){
+                        if(ensure_search_open(fd)!=0) return -1;
+                        if(kb_fetch(fd,map,sizeof(map))!=0) return -1;
+                    }
+                    have_map=1;
                 }
                 if(kb_tap_mode(fd,map,label,attempt==0?1:0)!=0){
+                    have_map=0;
                     if(ensure_search_open(fd)!=0) return -1;
                     continue;
                 }
                 sleep_ms(attempt==0?delay_ms:180);
             }
             done = kb_prefix_ok(fd,want,k+1);
+            /* tap tidak masuk / panel saran menggeser tombol -> peta diambil ulang */
+            if(!done && !digit) have_map=0;
         }
         if(!done){
             char *got=searchbox_text(fd);
@@ -2383,8 +2388,8 @@ static int pick_result_any(int fd, int tries, int delay_ms, char *outid, size_t 
 }
 
 static int wait_watch_any(int fd){
-    for(int i=0;i<14;i++){
-        sleep_ms(180);
+    for(int i=0;i<24;i++){
+        sleep_ms(220);
         pstate s; memset(&s,0,sizeof(s));
         if(read_state(fd,&s)==0 && watch_visible(&s)) return 0;
     }
@@ -2419,9 +2424,26 @@ static int open_watch_search(int fd, const char *id, const char *query){
             if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] pencarian: gagal menjalankan pencarian\n");
             continue;
         }
-        /* tidak ada patokan videoId: putar hasil teratas */
+        /* tidak ada patokan videoId: putar hasil teratas.
+           Hasil pencarian YouTube TV baru ter-render ~3-4 detik setelah
+           submit, jadi tunggu sampai ~10 detik sebelum menyerah. */
         char gotid[16]={0};
-        if(pick_result_any(fd,10,300,gotid,sizeof(gotid))>=0 && wait_watch_any(fd)==0){
+        if(pick_result_any(fd,25,400,gotid,sizeof(gotid))>=0 && wait_watch_any(fd)==0){
+            if(gotid[0]) snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",gotid);
+            fprintf(stderr,"[tvplay] watch dibuka via hasil pencarian teratas (%s, tanpa reload)\n", gotid);
+            return 0;
+        }
+        /* pencarian bisa belum benar-benar dijalankan (belum ada hasil):
+           tekan TELUSURI (=Enter) selama papan tombol masih tampil, lalu ulangi */
+        {
+            char kbmap[6144];
+            if(kb_fetch(fd,kbmap,sizeof(kbmap))==0 && kb_has(kbmap,"TELUSURI")){
+                fprintf(stderr,"[tvplay] belum ada hasil -> tekan TELUSURI (submit pencarian)\n");
+                g_tap_site="TELUSURI"; kb_tap_mode(fd,kbmap,"TELUSURI",0);
+                sleep_ms(600);
+            }
+        }
+        if(pick_result_any(fd,15,400,gotid,sizeof(gotid))>=0 && wait_watch_any(fd)==0){
             if(gotid[0]) snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",gotid);
             fprintf(stderr,"[tvplay] watch dibuka via hasil pencarian teratas (%s, tanpa reload)\n", gotid);
             return 0;
