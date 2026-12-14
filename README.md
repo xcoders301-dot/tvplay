@@ -121,4 +121,4 @@ paused=false loop=true`.
 
 ## Riwayat
 
-Lihat [`CHANGELOG.md`](CHANGELOG.md). Rilis saat ini: **v1.0.6** (mode senyap `-q`/`--quiet`/`TVPLAY_QUIET=1` untuk menonaktifkan log `[tvplay]`).
+Lihat [`CHANGELOG.md`](CHANGELOG.md). Rilis saat ini: **v1.0.7** (`next/prev` klik tombol transport native UI; scroll 1x bila tombol belum terlihat; mode senyap `-q`).

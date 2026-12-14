@@ -2970,42 +2970,81 @@ static int cmd_simple(int fd, const char *js, const char *label){
     printf("%s\n", res); free(res); return 0;
 }
 
-/* next/prev: repeat off sebelum eksekusi, on lagi setelah selesai (permintaan user). */
+/* next/prev: pakai UI tombol transport native YouTube TV (l< ll >l), bukan videoId/API.
+   Deteksi tombol [aria-label="Next"/"Previous"]; kalau belum muncul, scroll kebawah 1x
+   untuk memunculkan kontrol lalu klik tombol sesuai perintah. */
 static int cmd_nextprev(int fd, int is_next){
     int prev_loop = saved_loop();
-    if(prev_loop < 0) prev_loop = 1; /* default aman: nyalakan lagi */
-    TLOGF("[tvplay] repeat off -> %s -> repeat on\n", is_next?"next":"prev");
-    apply_loop(fd,0);
-    write_small_file(LOOP_PATH,"0");
+    if(prev_loop < 0) prev_loop = 1;
+    const char *label = is_next ? "Next" : "Previous";
+    TLOGF("[tvplay] %s via UI button\n", label);
 
-    const char *fn = is_next ? "nextVideo" : "previousVideo";
-    char expr[512];
-    snprintf(expr,sizeof(expr),
-        "(function(){try{var g=window._yttv&&window._yttv.Gn;if(!g||typeof g.%s!=='function') return JSON.stringify({ok:false,err:'no %s'});"
-        "g.%s(); return JSON.stringify({ok:true,via:'%s'});"
-        "}catch(e){return JSON.stringify({ok:false,err:String(e).slice(0,120)});}})()",
-        fn, fn, fn, fn);
-    char *r=eval_value(fd,expr,4000);
-    if(!r){ fprintf(stderr,"error: %s gagal\n", fn); apply_loop(fd,1); write_small_file(LOOP_PATH,"1"); return 1; }
-    printf("%s\n", r);
-    int ok=json_ok(r); free(r);
+    pstate before; memset(&before,0,sizeof(before));
+    read_state(fd,&before);
 
-    /* tunggu transisi video */
-    for(int i=0;i<10;i++){
+    char expr[640];
+    int clicked=0;
+    for(int attempt=0; attempt<2 && !clicked; attempt++){
+        snprintf(expr,sizeof(expr),
+            "(function(){var lab='%s';"
+            "var btn=Array.from(document.querySelectorAll('[aria-label=\"'+lab+'\"]')).find(function(b){var r=b.getBoundingClientRect();return r.width>0&&r.height>0;});"
+            "if(!btn) return JSON.stringify({ok:false,err:'no_button'});"
+            "var r=btn.getBoundingClientRect();"
+            "return JSON.stringify({ok:true,x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)});"
+            "})()", label);
+        char *r=eval_value(fd,expr,4000);
+        int x=0,y=0;
+        if(r){
+            if(strstr(r,"\"ok\":true")){
+                const char *px=strstr(r,"\"x\":"); const char *py=strstr(r,"\"y\":");
+                if(px) x=atoi(px+4);
+                if(py) y=atoi(py+4);
+            }
+            free(r);
+        }
+        if(x>0 && y>0){
+            char p[256];
+            snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":1,\"buttons\":0,\"type\":\"mouseMoved\"}",x,y);
+            char *mr=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(mr) free(mr);
+            snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":1,\"buttons\":1,\"type\":\"mousePressed\"}",x,y);
+            mr=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(mr) free(mr);
+            snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":0,\"buttons\":0,\"type\":\"mouseReleased\"}",x,y);
+            mr=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(mr) free(mr);
+            clicked=1;
+            printf("{\"ok\":true,\"via\":\"transport_button\",\"label\":\"%s\",\"x\":%d,\"y\":%d,\"attempt\":%d}\n", label, x, y, attempt+1);
+        } else if(attempt==0){
+            /* tombol belum ada: scroll kebawah 1x untuk memunculkan kontrol, lalu coba lagi */
+            fprintf(stderr,"[tvplay] tombol %s belum terlihat, scroll kebawah 1x lalu coba lagi\n", label);
+            char *sr=eval_value(fd,"(function(){try{window.scrollBy(0,500);window.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',code:'ArrowDown',keyCode:40,which:40,bubbles:true}));return '1';}catch(e){return '0';}})()",3000);
+            if(sr) free(sr);
+            sleep_ms(700);
+        }
+    }
+
+    if(!clicked){
+        fprintf(stderr,"error: tombol %s tidak ditemukan (setelah scroll)\n", label);
+        printf("{\"ok\":false,\"err\":\"no_button\",\"label\":\"%s\"}\n", label);
+        return 1;
+    }
+
+    /* tunggu transisi video setelah klik tombol */
+    int changed=0;
+    for(int i=0;i<15;i++){
         sleep_ms(400);
         pstate s; memset(&s,0,sizeof(s));
-        if(read_state(fd,&s)==0 && !s.paused && s.t>0.2 && s.dur>1.0) break;
+        if(read_state(fd,&s)==0){
+            if(before.vid[0] && s.vid[0] && strcmp(s.vid,before.vid)!=0){ changed=1; }
+            if(changed && s.dur>1.0) break;
+        }
     }
     pstate s; memset(&s,0,sizeof(s));
     if(read_state(fd,&s)==0)
         printf("vid=%s t=%.1f dur=%.1f paused=%s title=%s\n", s.vid, s.t, s.dur,
             (s.paused==1?"true":(s.paused==0?"false":"unknown")), s.title);
 
-    /* selesai -> repeat on lagi */
-    apply_loop(fd,1);
-    write_small_file(LOOP_PATH,"1");
+    if(saved_loop()==1) apply_loop(fd,1);
     printf("{\"repeat_restored\":true,\"prev_repeat\":%s}\n", prev_loop?"true":"false");
-    return ok?0:1;
+    return 0;
 }
 
 /* pilih kartu hasil pencarian ke-N tanpa mengetik ulang.
