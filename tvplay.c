@@ -976,7 +976,10 @@ static int wait_for_port(int timeout_sec){
     return 0;
 }
 
+static const char *g_tap_site="?";
 static void cdp_tap(int fd, int x, int y){
+    if(getenv("TVPLAY_DEBUG"))
+        fprintf(stderr,"[tap] %s %d,%d\n", g_tap_site, x, y);
     char p[256];
     snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":1,\"buttons\":0,\"type\":\"mouseMoved\"}",x,y);
     char *r=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(r) free(r);
@@ -1279,7 +1282,7 @@ static void try_select_profile(int fd){
         int x=atoi(px+4), y=atoi(py+4);
         if(x>0 && y>0){
             fprintf(stderr,"[tvplay] pilih profil (auto, layar pemilih muncul)\n");
-            cdp_tap(fd,x,y);
+            g_tap_site="profil"; cdp_tap(fd,x,y);
             sleep_ms(3000);
         }
     }
@@ -1635,7 +1638,7 @@ static int try_confirm_play(int fd){
     int x=px?atoi(px+4):0, y=py?atoi(py+4):0;
     if(x>0 && y>0){
         fprintf(stderr,"[tvplay] dialog konfirmasi terdeteksi -> klik 'putar' (%d,%d)\n", x, y);
-        cdp_tap(fd,x,y);
+        g_tap_site="dialog-putar"; cdp_tap(fd,x,y);
         free(v);
         return 1;
     }
@@ -1934,7 +1937,7 @@ static int open_watch_native(int fd, const char *id, double pos, int quick){
     if(find_target_tile(fd,id,quick?3:4,quick?150:150,&x,&y)!=0) return -2;
 
     fprintf(stderr,"[tvplay] klik kartu video target (%d,%d) -> navigasi watch tanpa reload\n", x, y);
-    cdp_tap(fd,x,y);
+    g_tap_site="kartu"; cdp_tap(fd,x,y);
     for(int i=0;i<12;i++){
         sleep_ms(200);
         pstate s; memset(&s,0,sizeof(s));
@@ -2030,6 +2033,7 @@ static void expect_text(const char *q, char *out, size_t cap){
 static int kb_tap_mode(int fd, char *map, const char *label, int fast){
     int x=0,y=0;
     if(kb_lookup(map,label,0,&x,&y)!=0) return -1;
+    g_tap_site=label;
     if(fast) cdp_tap_fast(fd,x,y); else cdp_tap(fd,x,y);
     return 0;
 }
@@ -2071,6 +2075,7 @@ static void key_char(int fd, char c){
 /* Pastikan kotak telusur terbuka & papan tombol layar tampil. Dipanggil ulang
    kalau kotak sempat hilang saat halaman re-render. */
 static int ensure_search_open(int fd){
+    if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] ensure_search_open\n");
     pstate s; memset(&s,0,sizeof(s));
     if(read_state(fd,&s)!=0) return -1;
     if(watch_visible(&s)) return -1;
@@ -2096,7 +2101,7 @@ static int ensure_search_open(int fd){
         if(getenv("TVPLAY_DEBUG"))
             fprintf(stderr,"[tvplay] buka kotak telusur: tap (%d,%d) hash=%s attempt=%d\n",
                     bx, by, s.hash[0]?s.hash:"?", attempt+1);
-        cdp_tap(fd,bx,by);
+        g_tap_site="buka-kotak"; cdp_tap(fd,bx,by);
         for(int i=0;i<16;i++){
             sleep_ms(120);
             if(kb_fetch(fd,map,sizeof(map))!=0 || !kb_has(map,"TELUSURI")) continue;
@@ -2126,6 +2131,7 @@ static int kb_prefix_ok(int fd, const char *want, int k){
 }
 
 static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
+    if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] kb_type_scan mulai: %s\n", q);
     char map[6144], want[512];
     expect_text(q,want,sizeof(want));
     int wl=(int)strlen(want);
@@ -2247,7 +2253,7 @@ static int open_watch_search(int fd, const char *id, const char *query){
     if(kb_fetch(fd,map,sizeof(map))==0 && kb_tap_mode(fd,map,"TELUSURI",1)==0){
         if(find_target_tile(fd,id,20,200,&x,&y)==0){
             fprintf(stderr,"[tvplay] klik hasil pencarian (%d,%d) -> navigasi watch tanpa reload\n", x, y);
-            cdp_tap(fd,x,y);
+            g_tap_site="hasil"; cdp_tap(fd,x,y);
             if(wait_watch_target(fd,id)==0) return 0;
         }
         if(getenv("TVPLAY_DEBUG")){
