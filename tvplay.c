@@ -1242,11 +1242,14 @@ static int at_home(int fd){
 
 /* Kembali ke beranda lewat BACK (maks 3x, berhenti begitu sampai). */
 static int go_home(int fd){
-    for(int i=0;i<3;i++){
+    /* BACK sekali, lalu tunggu transisi (animasi beranda ~1 s). Jangan mengirim
+       BACK berkali-kali: BACK di luar halaman watch bisa menutup app YouTube. */
+    for(int i=0;i<2;i++){
         send_back_key(fd);
-        for(int j=0;j<6;j++){
-            sleep_ms(150);
-            if(at_home(fd)) return 0;
+        for(int j=0;j<30;j++){
+            sleep_ms(100);
+            pstate s; memset(&s,0,sizeof(s));
+            if(read_state(fd,&s)==0 && (s.hash[0]==0 || strcmp(s.hash,"#/")==0)) return 0;
         }
     }
     return -1;
@@ -1855,7 +1858,7 @@ static int open_watch_native(int fd, const char *id, double pos, int quick){
     int x=0,y=0;
     /* quick: beranda sudah ter-render (baru kembali dari halaman watch) -> tile
        sudah ada sejak awal, tidak perlu menunggu feed lambat (cold start). */
-    if(find_target_tile(fd,id,quick?6:4,quick?200:150,&x,&y)!=0) return -2;
+    if(find_target_tile(fd,id,quick?3:4,quick?150:150,&x,&y)!=0) return -2;
 
     fprintf(stderr,"[tvplay] klik kartu video target (%d,%d) -> navigasi watch tanpa reload\n", x, y);
     cdp_tap(fd,x,y);
@@ -2058,7 +2061,7 @@ static int open_watch_search(int fd, const char *id, const char *query){
     }
 
     int x=0,y=0;
-    if(kb_type_scan(fd,query,id,60)==0){
+    if(kb_type_scan(fd,query,id,45)==0){
         if(wait_watch_target(fd,id)==0){
             fprintf(stderr,"[tvplay] watch dibuka via saran pencarian (tanpa reload)\n");
             return 0;
