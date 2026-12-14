@@ -1909,7 +1909,7 @@ static int kb_lookup(const char *map, const char *label, int ci, int *x, int *y)
             size_t n=(size_t)(sp-p);
             if(n==strlen(label) && (ci?strncasecmp(p,label,n):strncmp(p,label,n))==0){
                 int a=0,b=0;
-                if(sscanf(sp+1,"%d %d",&a,&b)==2 && a>0 && b>0){ *x=a; *y=b; return 0; }
+                if(sscanf(sp+1,"%d %d",&a,&b)==2 && a>0 && b>0){ if(x)*x=a; if(y)*y=b; return 0; }
             }
         }
         const char *nl=strchr(p,'\n'); p=nl?nl+1:NULL;
