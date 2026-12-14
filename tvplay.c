@@ -2606,40 +2606,44 @@ static int ensure_home(int fd){
 /* Ketuk hasil pencarian ke-N (1-based, urutan atas-ke-bawah lalu kiri-ke-kanan).
    Default N=1 = kartu paling atas. Tidak ada patokan videoId: YouTube sering
    menampilkan upload lain untuk judul yang sama. */
+static void send_enter_key(int fd){
+    static const char *down="{\"type\":\"rawKeyDown\",\"windowsVirtualKeyCode\":13,\"nativeVirtualKeyCode\":13,\"key\":\"Enter\",\"code\":\"Enter\"}";
+    static const char *up="{\"type\":\"keyUp\",\"windowsVirtualKeyCode\":13,\"nativeVirtualKeyCode\":13,\"key\":\"Enter\",\"code\":\"Enter\"}";
+    char *r=cdp_call(fd,"Input.dispatchKeyEvent",down,3000); if(r) free(r);
+    r=cdp_call(fd,"Input.dispatchKeyEvent",up,3000); if(r) free(r);
+}
+
 static int pick_result_any(int fd, int tries, int delay_ms, char *outid, size_t cap, int pick_index){
     if(outid && cap) outid[0]=0;
     if(pick_index < 1) pick_index = 1;
     for(int i=0;i<tries;i++){
         if(i) sleep_ms(delay_ms);
-        /* Kumpulkan SEMUA kartu lockup (termasuk offscreen), urutkan global,
-           lalu scroll kartu target ke viewport jika perlu, baru klik. */
+        /* Kumpulkan semua kartu lockup (termasuk offscreen). Untuk target yang
+           di luar viewport: fokus elemen lalu Enter (YouTube TV virtual list
+           horizontal tidak bisa discroll lewat scrollLeft JS). Untuk yang
+           terlihat: klik koordinat. */
         char expr[2200];
         snprintf(expr,sizeof(expr),
             "(function(){var want=%d;var ls=document.querySelectorAll('yt-lockup-view-model');"
             "var items=[];"
             "for(var i=0;i<ls.length;i++){var e=ls[i],b=e.getBoundingClientRect();"
             "if(b.width<200||b.height<120)continue;"
-            "var cx=Math.round(b.left+b.width/2);"
-            "var cy=Math.round(b.top+b.height*0.33);"
-            "items.push({i:i,x:cx,y:cy,top:Math.round(b.top),left:Math.round(b.left),w:Math.round(b.width),h:Math.round(b.height)});}"
+            "var cx=Math.round(b.left+b.width/2); var cy=Math.round(b.top+b.height*0.33);"
+            "items.push({i:i,x:cx,y:cy,top:Math.round(b.top),left:Math.round(b.left)});}"
             "items.sort(function(a,b){var ra=Math.round(a.top/80),rb=Math.round(b.top/80); if(ra!==rb) return ra-rb; return a.left-b.left;});"
             "if(items.length===0) return JSON.stringify({n:0});"
             "var idx=Math.min(want,items.length)-1; var it=items[idx];"
             "var vis=(it.y>=170&&it.y<=1030&&it.x>=60&&it.x<=1860);"
             "if(!vis){"
             "  var el=ls[it.i];"
-            "  try{el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});}catch(e){}"
-            "  /* scroll container horizontal/vertikal juga */"
-            "  var p=el.parentElement; for(var k=0;k<12&&p;k++){"
-            "    if(p.scrollWidth>p.clientWidth+20){ p.scrollLeft = Math.max(0, el.offsetLeft - (p.clientWidth/2) + (el.clientWidth/2)); }"
-            "    if(p.scrollHeight>p.clientHeight+20){ /* biarkan scrollIntoView */ }"
-            "    p=p.parentElement; }"
-            "  return JSON.stringify({n:items.length,idx:idx+1,needScroll:true});"
+            "  var btn=el.querySelector('yt-thumbnail-view-model')||el.querySelector('[tabindex]')||el;"
+            "  try{btn.focus();}catch(e){} try{el.focus();}catch(e){}"
+            "  return JSON.stringify({n:items.length,idx:idx+1,focused:true});"
             "}"
             "return JSON.stringify({x:it.x,y:it.y,n:items.length,idx:idx+1});})()", pick_index);
         char *r=eval_value(fd, expr, 3000);
         if(!r) continue;
-        int need_scroll = (strstr(r,"\"needScroll\":true")!=NULL);
+        int focused = (strstr(r,"\"focused\":true")!=NULL);
         const char *px=strstr(r,"\"x\":"); const char *py=strstr(r,"\"y\":");
         const char *pn=strstr(r,"\"n\":"); const char *pi=strstr(r,"\"idx\":");
         int x=0,y=0,n=0,idx=0;
@@ -2647,52 +2651,11 @@ static int pick_result_any(int fd, int tries, int delay_ms, char *outid, size_t 
         if(pn) n=atoi(pn+4);
         if(pi) idx=atoi(pi+5);
         free(r);
-        if(need_scroll){
-            /* setelah scroll, tunggu layout lalu ambil koordinat baru */
-            sleep_ms(450);
-            char expr2[1600];
-            snprintf(expr2,sizeof(expr2),
-                "(function(){var want=%d;var ls=document.querySelectorAll('yt-lockup-view-model');"
-                "var items=[];"
-                "for(var i=0;i<ls.length;i++){var e=ls[i],b=e.getBoundingClientRect();"
-                "if(b.width<200||b.height<120)continue;"
-                "var cx=Math.round(b.left+b.width/2);"
-                "var cy=Math.round(b.top+b.height*0.33);"
-                "items.push({x:cx,y:cy,top:Math.round(b.top),left:Math.round(b.left)});}"
-                "items.sort(function(a,b){var ra=Math.round(a.top/80),rb=Math.round(b.top/80); if(ra!==rb) return ra-rb; return a.left-b.left;});"
-                "if(items.length===0) return JSON.stringify({n:0});"
-                "var idx=Math.min(want,items.length)-1; var it=items[idx];"
-                "var vis=(it.y>=170&&it.y<=1030&&it.x>=60&&it.x<=1860);"
-                "if(!vis) return JSON.stringify({n:items.length,idx:idx+1,offscreen:true,x:it.x,y:it.y});"
-                "return JSON.stringify({x:it.x,y:it.y,n:items.length,idx:idx+1});})()", pick_index);
-            char *r2=eval_value(fd,expr2,2500);
-            if(!r2) continue;
-            px=strstr(r2,"\"x\":"); py=strstr(r2,"\"y\":"); pn=strstr(r2,"\"n\":"); pi=strstr(r2,"\"idx\":");
-            x=y=0; if(px&&py){ x=atoi(px+4); y=atoi(py+4); }
-            n=pn?atoi(pn+4):n; idx=pi?atoi(pi+5):idx;
-            int off = strstr(r2,"\"offscreen\":true")!=NULL;
-            free(r2);
-            if(off){
-                /* masih offscreen: coba geser pakai scrollLeft container langsung */
-                char expr3[1200];
-                snprintf(expr3,sizeof(expr3),
-                    "(function(){var want=%d;var ls=document.querySelectorAll('yt-lockup-view-model');"
-                    "var items=[]; for(var i=0;i<ls.length;i++){var e=ls[i],b=e.getBoundingClientRect(); if(b.width<200||b.height<120)continue;"
-                    "items.push({i:i,left:Math.round(b.left),top:Math.round(b.top)});}"
-                    "items.sort(function(a,b){var ra=Math.round(a.top/80),rb=Math.round(b.top/80); if(ra!==rb) return ra-rb; return a.left-b.left;});"
-                    "if(items.length<want) return 'no'; var el=ls[items[want-1].i];"
-                    "var p=el.parentElement; for(var k=0;k<14&&p;k++){ if(p.scrollWidth>p.clientWidth+20){ var r=p.getBoundingClientRect(); p.scrollLeft = el.offsetLeft - (r.width/2) + (el.offsetWidth/2); return 'scrolled'; } p=p.parentElement; }"
-                    "try{el.scrollIntoView({block:'center',inline:'center'});}catch(e){} return 'scrollIntoView'; })()", pick_index);
-                char *r3=eval_value(fd,expr3,2500); if(r3) free(r3);
-                sleep_ms(450);
-                continue; /* retry read */
-            }
-            if(x>0&&y>0){
-                fprintf(stderr,"[tvplay] klik kartu hasil #%d/%d di (%d,%d) (setelah scroll)\n", idx>0?idx:pick_index, n, x, y);
-                g_tap_site="hasil"; cdp_tap(fd,x,y);
-                return 0;
-            }
-            continue;
+        if(focused){
+            fprintf(stderr,"[tvplay] fokus kartu hasil #%d/%d (offscreen) -> Enter\n", idx>0?idx:pick_index, n);
+            sleep_ms(200);
+            send_enter_key(fd);
+            return 0;
         }
         if(x>0&&y>0){
             if(n>0 && pick_index>n)
