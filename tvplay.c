@@ -57,16 +57,45 @@ static int send_all(int fd,const void *buf,size_t len){
     const char *p=buf; while(len>0){ ssize_t n=send(fd,p,len,0); if(n<=0) return -1; p+=n; len-=n; } return 0;
 }
 
+/* baca HTTP response; berhenti begitu Content-Length terpenuhi (tidak menunggu close/timeout) */
+static char *recv_http_all(int fd, size_t cap0, size_t *outlen){
+    size_t cap=cap0, len=0;
+    char *buf=malloc(cap); if(!buf) return NULL;
+    long cl=-1; size_t body_start=0; int have_hdr=0;
+    for(;;){
+        if(len+4096>cap){ cap*=2; char *nb=realloc(buf,cap); if(!nb){free(buf);return NULL;} buf=nb; }
+        ssize_t n=recv(fd,buf+len,cap-len-1,0);
+        if(n<=0) break;
+        len+=n; buf[len]=0;
+        if(!have_hdr){
+            char *h=strstr(buf,"\r\n\r\n");
+            if(h && (size_t)(h-buf+4)<=len){
+                have_hdr=1;
+                body_start=(size_t)(h-buf)+4;
+                const char *clp=NULL;
+                for(const char *q=buf; q<h; q++){
+                    if(!strncasecmp(q,"content-length:",15)){ clp=q+15; break; }
+                }
+                if(clp) cl=strtol(clp,NULL,10);
+                /* setelah header, jangan tunggu close: timeout dipendekkan */
+                struct timeval st; st.tv_sec=0; st.tv_usec=250000;
+                setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&st,sizeof(st));
+            }
+        } else {
+            if(cl>=0 && (long)(len-body_start)>=cl) break;
+        }
+    }
+    if(outlen) *outlen=len;
+    return buf;
+}
+
 static char *http_get(const char *host,int port,const char *path){
-    int fd=connect_tcp(host,port,2000); if(fd<0) return NULL;
+    int fd=connect_tcp(host,port,1500); if(fd<0) return NULL;
     char req[512]; snprintf(req,sizeof(req),"GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",path,host,port);
     if(send_all(fd,req,strlen(req))<0){ close(fd); return NULL; }
-    size_t cap=65536, len=0; char *buf=malloc(cap); if(!buf){close(fd);return NULL;}
-    for(;;){
-        if(len+4096>cap){ cap*=2; char *nb=realloc(buf,cap); if(!nb){free(buf);close(fd);return NULL;} buf=nb; }
-        ssize_t n=recv(fd,buf+len,cap-len-1,0); if(n<=0) break; len+=n;
-    }
-    close(fd); buf[len]=0;
+    char *buf=recv_http_all(fd,65536,NULL);
+    close(fd);
+    if(!buf) return NULL;
     char *body=strstr(buf,"\r\n\r\n"); if(!body){ free(buf); return NULL; }
     body+=4;
     char *out=strdup(body); free(buf); return out;
@@ -100,12 +129,9 @@ static char *http_post_soap(const char *host,int port,const char *path,const cha
         "Content-Length: %d\r\nConnection: close\r\n\r\n", path, host, port, action, blen);
     if(send_all(fd,hdr,strlen(hdr))<0){ close(fd); return NULL; }
     if(send_all(fd,body_xml,blen)<0){ close(fd); return NULL; }
-    size_t cap=16384,len=0; char *buf=malloc(cap); if(!buf){close(fd);return NULL;}
-    for(;;){
-        if(len+4096>cap){ cap*=2; char *nb=realloc(buf,cap); if(!nb){free(buf);close(fd);return NULL;} buf=nb; }
-        ssize_t n=recv(fd,buf+len,cap-len-1,0); if(n<=0) break; len+=n;
-    }
-    close(fd); buf[len]=0;
+    char *buf=recv_http_all(fd,16384,NULL);
+    close(fd);
+    if(!buf) return NULL;
     char *body=strstr(buf,"\r\n\r\n");
     char *out=strdup(body?body+4:buf); free(buf); return out;
 }
