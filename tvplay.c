@@ -2985,10 +2985,14 @@ static int cmd_nextprev(int fd, int is_next){
     char expr[640];
     int clicked=0;
 
-    /* deteksi tombol: ada/belum (berdasarkan elemen dengan rect) */
+    /* deteksi tombol: ada & siap diklik (terlihat, bukan aria-hidden) */
     snprintf(expr,sizeof(expr),
         "(function(){var lab='%s';"
-        "var btn=Array.from(document.querySelectorAll('[aria-label=\"'+lab+'\"]')).find(function(b){var r=b.getBoundingClientRect();return r.width>0&&r.height>0;});"
+        "var btn=Array.from(document.querySelectorAll('[aria-label=\"'+lab+'\"]')).find(function(b){"
+        "  var r=b.getBoundingClientRect(); if(!(r.width>0&&r.height>0)) return false;"
+        "  if(b.getAttribute('aria-hidden')==='true') return false;"
+        "  return true;"
+        "});"
         "if(!btn) return JSON.stringify({ok:false,err:'no_button'});"
         "var r=btn.getBoundingClientRect();"
         "return JSON.stringify({ok:true,x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)});"
@@ -2999,8 +3003,8 @@ static int cmd_nextprev(int fd, int is_next){
     if(r) free(r);
 
     if(!found){
-        /* tombol belum ada: scroll kebawah 1x untuk memunculkan, lalu deteksi ulang */
-        fprintf(stderr,"[tvplay] tombol %s belum ada, scroll kebawah 1x lalu coba lagi\n", label);
+        /* tombol belum terlihat: scroll kebawah 1x untuk memunculkan kontrol, lalu deteksi ulang */
+        fprintf(stderr,"[tvplay] tombol %s belum terlihat, scroll kebawah 1x\n", label);
         char *kd=cdp_call(fd,"Input.dispatchKeyEvent",
             "{\"type\":\"keyDown\",\"key\":\"ArrowDown\",\"code\":\"ArrowDown\",\"windowsVirtualKeyCode\":40,\"nativeVirtualKeyCode\":40}",3000);
         if(kd) free(kd);
@@ -3014,35 +3018,67 @@ static int cmd_nextprev(int fd, int is_next){
     }
 
     if(found){
-        /* scroll kebawah 1x untuk memunculkan kontrol, lalu tekan tombol sesuai perintah */
-        char *kd=cdp_call(fd,"Input.dispatchKeyEvent",
-            "{\"type\":\"keyDown\",\"key\":\"ArrowDown\",\"code\":\"ArrowDown\",\"windowsVirtualKeyCode\":40,\"nativeVirtualKeyCode\":40}",3000);
-        if(kd) free(kd);
-        char *ku=cdp_call(fd,"Input.dispatchKeyEvent",
-            "{\"type\":\"keyUp\",\"key\":\"ArrowDown\",\"code\":\"ArrowDown\",\"windowsVirtualKeyCode\":40,\"nativeVirtualKeyCode\":40}",3000);
-        if(ku) free(ku);
-        sleep_ms(600);
-        /* baca posisi terbaru lalu klik */
-        char *r3=eval_value(fd,expr,4000);
-        int x=0,y=0;
-        if(r3){
-            if(strstr(r3,"\"ok\":true")){
-                const char *px=strstr(r3,"\"x\":"); const char *py=strstr(r3,"\"y\":");
-                if(px) x=atoi(px+4);
-                if(py) y=atoi(py+4);
+        int max_clicks = is_next ? 1 : 2; /* prev: 1x = restart video, 2x = ke video sebelumnya */
+        for(int ci=0; ci<max_clicks && !clicked; ci++){
+            /* kalau klik ke-2 (prev), pastikan kontrol masih terlihat */
+            if(ci>0){
+                char *kd=cdp_call(fd,"Input.dispatchKeyEvent",
+                    "{\"type\":\"keyDown\",\"key\":\"ArrowDown\",\"code\":\"ArrowDown\",\"windowsVirtualKeyCode\":40,\"nativeVirtualKeyCode\":40}",3000);
+                if(kd) free(kd);
+                char *ku=cdp_call(fd,"Input.dispatchKeyEvent",
+                    "{\"type\":\"keyUp\",\"key\":\"ArrowDown\",\"code\":\"ArrowDown\",\"windowsVirtualKeyCode\":40,\"nativeVirtualKeyCode\":40}",3000);
+                if(ku) free(ku);
+                sleep_ms(400);
             }
-            free(r3);
-        }
-        if(x>0 && y>0){
-            char p[256];
-            snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":1,\"buttons\":0,\"type\":\"mouseMoved\"}",x,y);
-            char *mr=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(mr) free(mr);
-            snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":1,\"buttons\":1,\"type\":\"mousePressed\"}",x,y);
-            mr=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(mr) free(mr);
-            snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":0,\"buttons\":0,\"type\":\"mouseReleased\"}",x,y);
-            mr=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(mr) free(mr);
-            clicked=1;
-            printf("{\"ok\":true,\"via\":\"transport_button\",\"label\":\"%s\",\"x\":%d,\"y\":%d}\n", label, x, y);
+            /* baca posisi terbaru lalu tekan tombol sesuai perintah */
+            char *r3=eval_value(fd,expr,4000);
+            int x=0,y=0;
+            if(r3){
+                if(strstr(r3,"\"ok\":true")){
+                    const char *px=strstr(r3,"\"x\":"); const char *py=strstr(r3,"\"y\":");
+                    if(px) x=atoi(px+4);
+                    if(py) y=atoi(py+4);
+                }
+                free(r3);
+            }
+            if(x>0 && y>0){
+                char p[256];
+                snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":1,\"buttons\":0,\"type\":\"mouseMoved\"}",x,y);
+                char *mr=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(mr) free(mr);
+                snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":1,\"buttons\":1,\"type\":\"mousePressed\"}",x,y);
+                mr=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(mr) free(mr);
+                snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":0,\"buttons\":0,\"type\":\"mouseReleased\"}",x,y);
+                mr=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(mr) free(mr);
+                printf("{\"ok\":true,\"via\":\"transport_button\",\"label\":\"%s\",\"x\":%d,\"y\":%d,\"click\":%d}\n", label, x, y, ci+1);
+
+                /* tunggu efek klik */
+                int changed=0; int restarted=0;
+                for(int i=0;i<12;i++){
+                    sleep_ms(350);
+                    pstate s; memset(&s,0,sizeof(s));
+                    if(read_state(fd,&s)==0){
+                        if(before.vid[0] && s.vid[0] && strcmp(s.vid,before.vid)!=0) changed=1;
+                        if(!changed && before.vid[0] && s.vid[0] && strcmp(s.vid,before.vid)==0 && s.t < 3.0) restarted=1;
+                        if(changed && s.dur>1.0) break;
+                        if(!is_next && restarted && ci==0) break; /* prev klik-1 hanya restart -> lanjut klik-2 */
+                    }
+                }
+                pstate s; memset(&s,0,sizeof(s));
+                if(read_state(fd,&s)==0){
+                    if(before.vid[0] && s.vid[0] && strcmp(s.vid,before.vid)!=0) changed=1;
+                    if(!changed && before.vid[0] && s.vid[0] && strcmp(s.vid,before.vid)==0 && s.t < 3.0) restarted=1;
+                }
+                if(is_next){
+                    clicked=1; /* next cukup 1x */
+                } else {
+                    /* prev: sukses kalau video berganti; kalau hanya restart, lakukan klik ke-2 */
+                    if(changed){ clicked=1; }
+                    else if(ci+1 >= max_clicks){ clicked=1; } /* sudah coba maksimal */
+                    /* else loop lanjut klik ke-2 */
+                }
+            } else {
+                break;
+            }
         }
     }
 
@@ -3052,16 +3088,6 @@ static int cmd_nextprev(int fd, int is_next){
         return 1;
     }
 
-    /* tunggu transisi video setelah klik tombol */
-    int changed=0;
-    for(int i=0;i<15;i++){
-        sleep_ms(400);
-        pstate s; memset(&s,0,sizeof(s));
-        if(read_state(fd,&s)==0){
-            if(before.vid[0] && s.vid[0] && strcmp(s.vid,before.vid)!=0){ changed=1; }
-            if(changed && s.dur>1.0) break;
-        }
-    }
     pstate s; memset(&s,0,sizeof(s));
     if(read_state(fd,&s)==0)
         printf("vid=%s t=%.1f dur=%.1f paused=%s title=%s\n", s.vid, s.t, s.dur,
