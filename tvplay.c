@@ -2190,6 +2190,16 @@ static int kb_prefix_ok(int fd, const char *want, int k){
     return ok;
 }
 
+/* Beberapa percobaan singkat: event klik & render kotak telusur tidak instan.
+   Kalau langsung dinyatakan gagal, tap ulang membuat huruf dobel. */
+static int kb_wait_prefix(int fd, const char *want, int k){
+    for(int q=0;q<5;q++){
+        sleep_ms(q==0?70:70);
+        if(kb_prefix_ok(fd,want,k)) return 1;
+    }
+    return 0;
+}
+
 static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
     (void)id;
     if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] kb_type_scan mulai: %s\n", q);
@@ -2244,7 +2254,7 @@ static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
                     g_tap_site=label;
                     cdp_tap_send(fd,kx,ky);
                     sleep_ms(delay_ms);
-                    done = kb_prefix_ok(fd,want,k+1);
+                    done = kb_wait_prefix(fd,want,k+1);
                     if(!done) have_map=0;
                     continue;
                 }
@@ -2253,9 +2263,13 @@ static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
                     if(ensure_search_open(fd)!=0) return -1;
                     continue;
                 }
-                sleep_ms(attempt==0?delay_ms:180);
+                sleep_ms(60);
+                done = kb_wait_prefix(fd,want,k+1);
+                if(done) continue;
+                sleep_ms(120);
+                continue;
             }
-            done = kb_prefix_ok(fd,want,k+1);
+            done = kb_wait_prefix(fd,want,k+1);
             /* tap tidak masuk / panel saran menggeser tombol -> peta diambil ulang */
             if(!done && !digit) have_map=0;
         }
