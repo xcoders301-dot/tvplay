@@ -2087,6 +2087,9 @@ static int ensure_search_open(int fd){
             sleep_ms(400);
             continue;
         }
+        if(getenv("TVPLAY_DEBUG"))
+            fprintf(stderr,"[tvplay] buka kotak telusur: tap (%d,%d) hash=%s attempt=%d\n",
+                    bx, by, s.hash[0]?s.hash:"?", attempt+1);
         cdp_tap(fd,bx,by);
         for(int i=0;i<16;i++){
             sleep_ms(120);
@@ -2094,6 +2097,8 @@ static int ensure_search_open(int fd){
             char *t=searchbox_text(fd);
             if(t){ free(t); return 0; }
         }
+        if(getenv("TVPLAY_DEBUG"))
+            fprintf(stderr,"[tvplay] kotak telusur tidak membuka papan tombol (peta: %.40s)\n", map);
     }
     return -1;
 }
