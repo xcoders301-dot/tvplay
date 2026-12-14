@@ -1799,47 +1799,41 @@ static int load_at(int fd, const char *id, double pos){
    halaman watch. Tanpa splash YouTube, dan layer video langsung terpasang
    (tidak ada layar hitam). */
 static int open_watch_native(int fd, const char *id, double pos){
-    char suffix[48]; suffix[0]=0;
-    if(pos>1.0) snprintf(suffix,sizeof(suffix),",startSeconds:%.1f",pos);
-    char expr[768];
-    snprintf(expr,sizeof(expr),
-        "(function(){try{var g=window._yttv&&window._yttv.Gn;"
-        "if(!g||typeof g.loadVideoById!=='function')return 'noplayer';"
-        "g.loadVideoById({videoId:'%s'%s});if(g.playVideo)g.playVideo();return 'ok';}"
-        "catch(e){return 'err:'+String(e).slice(0,80);}})()", id, suffix);
-    char *r=eval_value(fd,expr,4000);
-    if(!r || strcmp(r,"ok")!=0){ if(r) free(r); return -1; }
-    free(r);
-
-    /* tunggu kartu preview video target muncul (video sudah mulai memutar) */
+    (void)pos;
+    /* Cari kartu (tile) di beranda yang benar-benar berisi video target: thumbnail
+       kartu memuat videoId target (i.ytimg.com/vi/<id>/...). JANGAN memakai
+       'ytlr-playback-preview' generik: elemen itu bisa berupa kartu Mix/playlist
+       yang terikat ke video lain, sehingga klik membuka video yang salah. */
     int x=0,y=0;
-    for(int i=0;i<16;i++){
-        sleep_ms(300);
-        char cexpr[768];
+    for(int i=0;i<18 && !(x>0 && y>0);i++){
+        if(i) sleep_ms(250);
+        char cexpr[1400];
         snprintf(cexpr,sizeof(cexpr),
-            "(function(){try{var g=window._yttv&&window._yttv.Gn;"
-            "var vd=g&&g.getVideoData?g.getVideoData().video_id:'';"
-            "if(vd&&vd!=='%s')return '';}catch(e){}"
-            "var sels=['ytlr-playback-preview','ytlr-thumbnail-overlay-resume-playback-renderer'];"
-            "for(var i=0;i<sels.length;i++){var e=document.querySelector(sels[i]);if(!e)continue;"
-            "var r=e.getBoundingClientRect();if(r.width<200||r.height<150)continue;"
-            "return JSON.stringify({x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)});}"
-            "return '';})()", id);
+            "(function(){var id='%s';var all=document.getElementsByTagName('*');var best=null;"
+            "for(var i=0;i<all.length;i++){var e=all[i],hay='';"
+            "if(e.tagName==='IMG'){hay=e.getAttribute('src')||'';}"
+            "else{var st=e.getAttribute&&e.getAttribute('style');if(st)hay=st;}"
+            "if(hay.indexOf(id)<0)continue;"
+            "var p=e;for(var d=0;d<6&&p;d++,p=p.parentElement){var r=p.getBoundingClientRect();"
+            "if(r.width>=320&&r.height>=180&&r.width<=1200&&r.height<=800&&r.top>-20&&r.top<950){"
+            "var a=r.width*r.height;"
+            "if(!best||a<best.a)best={x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),w:Math.round(r.width),h:Math.round(r.height),a:a};"
+            "break;}}}"
+            "return best?JSON.stringify(best):'';})()", id);
         char *c=eval_value(fd,cexpr,1500);
         if(c){
             const char *px=strstr(c,"\"x\":"); const char *py=strstr(c,"\"y\":");
             if(px) x=atoi(px+4);
             if(py) y=atoi(py+4);
             free(c);
-            if(x>0 && y>0) break;
         }
     }
     if(x<=0 || y<=0) return -2;
 
-    fprintf(stderr,"[tvplay] klik kartu preview (%d,%d) -> navigasi watch tanpa reload\n", x, y);
+    fprintf(stderr,"[tvplay] klik kartu video target (%d,%d) -> navigasi watch tanpa reload\n", x, y);
     cdp_tap(fd,x,y);
-    for(int i=0;i<20;i++){
-        sleep_ms(250);
+    for(int i=0;i<10;i++){
+        sleep_ms(200);
         pstate s; memset(&s,0,sizeof(s));
         if(read_state(fd,&s)==0 && watch_visible(&s) && !strcmp(s.vid,id)) return 0;
     }
@@ -1853,7 +1847,7 @@ static int open_watch(int fd, const char *id, double pos){
         "catch(e){return String(e);}})()", id);
     g_last_open_reload=0;
     if(open_watch_native(fd,id,pos)==0){
-        fprintf(stderr,"[tvplay] halaman watch dibuka via kartu preview (tanpa reload, tanpa splash)\n");
+        fprintf(stderr,"[tvplay] halaman watch dibuka via kartu video target (tanpa reload, tanpa splash)\n");
         return 0;
     }
     g_last_open_reload=1;
