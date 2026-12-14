@@ -1212,6 +1212,36 @@ static void wait_and_select_profile(int fd, int timeout_ms){
     }
 }
 
+/* Kirim tombol BACK lewat CDP (trusted) supaya router YouTube TV benar-benar
+   navigasi ke beranda, bukan cuma mengganti hash. */
+static void send_back_key(int fd){
+    static const char *down="{\"type\":\"rawKeyDown\",\"windowsVirtualKeyCode\":10009,"
+        "\"nativeVirtualKeyCode\":10009,\"key\":\"GoBack\",\"code\":\"GoBack\"}";
+    static const char *up="{\"type\":\"keyUp\",\"windowsVirtualKeyCode\":10009,"
+        "\"nativeVirtualKeyCode\":10009,\"key\":\"GoBack\",\"code\":\"GoBack\"}";
+    char *r=cdp_call(fd,"Input.dispatchKeyEvent",down,3000); if(r) free(r);
+    r=cdp_call(fd,"Input.dispatchKeyEvent",up,3000); if(r) free(r);
+}
+
+static int at_home(int fd){
+    pstate s; memset(&s,0,sizeof(s));
+    if(read_state(fd,&s)<0) return 0;
+    if(watch_visible(&s)) return 0;
+    return (s.hash[0]==0 || strcmp(s.hash,"#/")==0);
+}
+
+/* Kembali ke beranda lewat BACK (maks 3x, berhenti begitu sampai). */
+static int go_home(int fd){
+    for(int i=0;i<3;i++){
+        send_back_key(fd);
+        for(int j=0;j<6;j++){
+            sleep_ms(150);
+            if(at_home(fd)) return 0;
+        }
+    }
+    return -1;
+}
+
 static int cmd_play(int *fdp, int *portp, const char *query){
     int fd=*fdp;
     fprintf(stderr,"[tvplay] resolve: %s\n", query);
@@ -1226,12 +1256,25 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         sleep_ms(800);
     }
 
-    /* route-first: kalau belum benar-benar di halaman watch, buka via reload ber-hash.
-       Hash-change biasa diabaikan router YouTube TV (revert ke #/). */
+    /* Bila halaman watch sedang memutar video LAIN, judul/channel/views di layar
+       masih milik video itu (watch page di-render dari data route, bukan dari
+       player). `loadVideoById` saja tidak memperbaruinya -> metadata tidak sinkron.
+       Solusi: kembali ke beranda dulu, lalu navigasi watch yang sesungguhnya
+       (klik kartu preview) supaya metadata di-render untuk video target. */
     pstate s0; memset(&s0,0,sizeof(s0));
     int pre_opened=0;
+    if(read_state(fd,&s0)==0 && on_watch(&s0) && strcmp(s0.vid,id)!=0){
+        fprintf(stderr,"[tvplay] halaman watch memutar video lain (%s) -> judul/metadata tidak sinkron, ulang navigasi dari beranda\n", s0.vid);
+        if(go_home(fd)==0) fprintf(stderr,"[tvplay] beranda tercapai\n");
+    }
+
+    /* route-first: kalau belum benar-benar di halaman watch, buka via navigasi
+       (kartu preview; reload ber-hash hanya fallback). */
+    memset(&s0,0,sizeof(s0));
     if(read_state(fd,&s0)==0 && !watch_visible(&s0)){
-        double p0=(s0.dur>1.0 && s0.t>1.0)? s0.t : 0.0;
+        /* posisi lama hanya dipakai kalau video yang diminta SAMA (resume);
+           video berbeda harus mulai dari 0, bukan dari menit video sebelumnya */
+        double p0=(!strcmp(s0.vid,id) && s0.dur>1.0 && s0.t>1.0)? s0.t : 0.0;
         if(open_watch(fd,id,p0)==0) pre_opened=1;
     }
 
