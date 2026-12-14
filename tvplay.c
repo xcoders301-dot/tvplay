@@ -780,35 +780,51 @@ static int wait_for_player_api(int fd, int timeout_ms){
     return 0;
 }
 
+/* cari kartu modul (mis. TizenTube) di UI TizenBrew lalu klik; 1=klik, 0=tidak ada, -1=error */
+static int click_module_card(int fd, const char *name){
+    char js[1400];
+    snprintf(js,sizeof(js),
+        "(function(){var all=document.querySelectorAll('*'),best=null;"
+        "for(var i=0;i<all.length;i++){var e=all[i],t=(e.textContent||'').replace(/\\s+/g,' ').trim();"
+        "if(t.indexOf('%s')<0) continue; var r=e.getBoundingClientRect(); if(r.width<20||r.height<10) continue;"
+        "if(!best||(r.width*r.height)<best.area){best={area:r.width*r.height,x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),t:t.slice(0,40)};}}"
+        "return best?JSON.stringify(best):'';})()", name);
+    char *card = eval_value(fd, js, 3000);
+    if(!card || !*card || strcmp(card,"null")==0){ if(card) free(card); return 0; }
+    const char *px=strstr(card,"\"x\":"); const char *py=strstr(card,"\"y\":");
+    int x=px?atoi(px+4):0, y=py?atoi(py+4):0;
+    if(x>0 && y>0){
+        fprintf(stderr,"[tvplay] klik kartu %s (%d,%d)\n", name, x, y);
+        cdp_tap(fd,x,y);
+        free(card);
+        return 1;
+    }
+    fprintf(stderr,"[tvplay] kartu %s ada tapi koordinat invalid: %s\n", name, card);
+    free(card);
+    return -1;
+}
+
 static int ensure_youtube_page(int *fd_inout){
     int fd=*fd_inout;
-    char *href = eval_value(fd, "location.href", 8000);
+    char *href = eval_value(fd, "location.href||''", 3000);
     if(href && strstr(href,"youtube.com")){ free(href); return 0; }
     if(href) free(href);
 
-    /* try to click TizenTube card on TizenBrew UI */
-    const char *card_js = "(function(){var all=document.querySelectorAll('*'),best=null;"
-        "for(var i=0;i<all.length;i++){var e=all[i],t=(e.textContent||'').replace(/\\\\s+/g,' ').trim();"
-        "if(t.indexOf('TizenTube')<0) continue; var r=e.getBoundingClientRect(); if(r.width<20||r.height<10) continue;"
-        "if(!best||(r.width*r.height)<best.area){best={area:r.width*r.height,x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),t:t.slice(0,40)};}}"
-        "return JSON.stringify(best);})()";
-    char *card = eval_value(fd, card_js, 8000);
-    if(card && strcmp(card,"null")!=0 && strstr(card,"\"x\"")){
-        const char *px=strstr(card,"\"x\":"); const char *py=strstr(card,"\"y\":");
-        int x=px?atoi(px+4):0; int y=py?atoi(py+4):0;
-        if(x>0 && y>0){
-            fprintf(stderr,"[tvplay] klik kartu TizenTube (%d,%d)\n", x,y);
-            cdp_tap(fd,x,y);
-        } else {
-            fprintf(stderr,"[tvplay] kartu TizenTube ditemukan tapi koordinat invalid: %s\n", card);
-            free(card); return -1;
-        }
-    } else {
-        fprintf(stderr,"[tvplay] kartu TizenTube tidak ditemukan (mungkin sudah loading?)\n");
+    /* UI TizenBrew bisa butuh beberapa detik sampai kartu modul ter-render:
+       poll kartu (bukan cek sekali), klik begitu ketemu */
+    int clicked=0;
+    for(int i=0;i<50;i++){
+        href = eval_value(fd, "location.href||''", 3000);
+        if(href && strstr(href,"youtube.com")){ free(href); return 0; }
+        if(href) free(href);
+        int r=click_module_card(fd,"TizenTube");
+        if(r==1){ clicked=1; break; }
+        if(i==0) fprintf(stderr,"[tvplay] kartu TizenTube belum ada, tunggu render...\n");
+        sleep_ms(300);
     }
-    if(card) free(card);
+    if(!clicked) fprintf(stderr,"[tvplay] kartu TizenTube tidak ditemukan setelah 15s\n");
 
-    /* wait for youtube target to appear on same port (poll cepat) */
+    /* tunggu target youtube muncul di port yang sama */
     int port = read_cache_port();
     if(port<=0) port = get_port();
     fprintf(stderr,"[tvplay] menunggu modul YouTube aktif...\n");
@@ -816,18 +832,15 @@ static int ensure_youtube_page(int *fd_inout){
         sleep_ms(250);
         if(port>0 && ws_has_youtube(port)){
             fprintf(stderr,"[tvplay] modul YouTube aktif\n");
-            /* reconnect to youtube page */
             close(fd);
             char *ws = find_ws_url(port);
             if(!ws) return -1;
             int nfd = ws_connect_url(ws); free(ws);
             if(nfd<0) return -1;
             *fd_inout = nfd;
-            /* tunggu API player siap (poll, bukan sleep fixed) */
             wait_for_player_api(nfd, 8000);
             return 0;
         }
-        /* maybe port changed */
         int p2=get_port(); if(p2>0) port=p2;
     }
     fprintf(stderr,"[tvplay] timeout menunggu modul YouTube\n");
