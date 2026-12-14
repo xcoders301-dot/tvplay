@@ -85,9 +85,9 @@ static char *recv_http_all(int fd, size_t cap0, size_t *outlen){
                 struct timeval st; st.tv_sec=0; st.tv_usec=250000;
                 setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&st,sizeof(st));
             }
-        } else {
-            if(cl>=0 && (long)(len-body_start)>=cl) break;
         }
+        /* body sudah lengkap (Content-Length terpenuhi) -> langsung selesai */
+        if(have_hdr && cl>=0 && (long)(len-body_start)>=cl) break;
     }
     if(outlen) *outlen=len;
     return buf;
