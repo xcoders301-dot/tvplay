@@ -687,6 +687,60 @@ static char *resolve_query_to_id(const char *query){
     return NULL;
 }
 
+/* Decode escape JSON sederhana (\uXXXX -> UTF-8) untuk judul oEmbed. */
+static void json_unescape(const char *in, char *out, size_t outsz){
+    size_t j=0;
+    for(size_t i=0; in[i] && j+4<outsz; i++){
+        char c=in[i];
+        if(c!='\\'){ out[j++]=c; continue; }
+        i++;
+        if(!in[i]) break;
+        if(in[i]=='u'){
+            unsigned cp=0; size_t k=0;
+            for(;k<4 && in[i+1+k];k++){
+                char h=in[i+1+k]; cp<<=4;
+                if(h>='0'&&h<='9') cp|=(unsigned)(h-'0');
+                else if(h>='a'&&h<='f') cp|=(unsigned)(h-'a'+10);
+                else if(h>='A'&&h<='F') cp|=(unsigned)(h-'A'+10);
+            }
+            i+=k;
+            if(cp<0x80) out[j++]=(char)cp;
+            else if(cp<0x800){ out[j++]=(char)(0xC0|(cp>>6)); out[j++]=(char)(0x80|(cp&0x3F)); }
+            else { out[j++]=(char)(0xE0|(cp>>12)); out[j++]=(char)(0x80|((cp>>6)&0x3F)); out[j++]=(char)(0x80|(cp&0x3F)); }
+        } else if(in[i]=='n' || in[i]=='t' || in[i]=='r'){ out[j++]=' '; }
+        else { out[j++]=in[i]; }
+    }
+    out[j]=0;
+}
+
+/* Judul video dari oEmbed (dipakai supaya input berupa videoId/URL tetap bisa
+   dibuka lewat pencarian -> tanpa reload halaman/splash). */
+static char *fetch_video_title(const char *id){
+    if(!looks_like_video_id(id)) return NULL;
+    char cmd[640];
+    snprintf(cmd,sizeof(cmd),
+        "curl -sfL --max-time 8 -A 'Mozilla/5.0 (SMART-TV; LINUX; Tizen 10.0)' "
+        "'https://www.youtube.com/oembed?format=json&url=https%%3A%%2F%%2Fwww.youtube.com%%2Fwatch%%3Fv%%3D%s' 2>/dev/null",
+        id);
+    char *out=run_cmd_capture(cmd);
+    if(!out) return NULL;
+    char *p=strstr(out,"\"title\":\"");
+    if(!p){ free(out); return NULL; }
+    p+=9;
+    char raw[512]; size_t j=0;
+    for(; *p && *p!='"' && j<sizeof(raw)-8; p++){
+        if(*p=='\\' && p[1]) raw[j++]=*p++;
+        raw[j++]=*p;
+    }
+    raw[j]=0; free(out);
+    char dec[512];
+    json_unescape(raw,dec,sizeof(dec));
+    char *t=dec; while(*t==' ') t++;
+    size_t n=strlen(t); while(n && t[n-1]==' ') t[--n]=0;
+    if(!*t) return NULL;
+    return strdup(t);
+}
+
 static void sleep_ms(int ms){ struct timespec ts; ts.tv_sec=ms/1000; ts.tv_nsec=(ms%1000)*1000000L; nanosleep(&ts,NULL); }
 
 typedef struct {
@@ -1260,7 +1314,16 @@ static int cmd_play(int *fdp, int *portp, const char *query){
     char *id = resolve_query_to_id(query);
     if(!id){ fprintf(stderr,"error: tidak bisa menemukan videoId untuk query '%s'\n", query); return 2; }
     fprintf(stderr,"[tvplay] videoId: %s\n", id);
-    g_query_text = query;   /* hanya dipakai jalur pencarian; id/url ditolak di dalam */
+    /* Untuk input berupa id/URL, ambil judulnya supaya bisa dibuka lewat
+       pencarian (jalur tanpa reload/splash). Gagal ambil judul -> cari id-nya. */
+    char *title_tmp=NULL;
+    const char *stext=query;
+    if(looks_like_video_id(query) || extract_video_id_from_url(query)){
+        title_tmp=fetch_video_title(id);
+        stext = (title_tmp && *title_tmp) ? title_tmp : id;
+        fprintf(stderr,"[tvplay] teks pencarian: %s\n", stext);
+    }
+    g_query_text = stext;
 
     /* jika cold start menampilkan pemilih profil, pilih dulu agar tidak ada double-picker */
     if(picker_visible_cdp(fd)){
@@ -1312,30 +1375,6 @@ static int cmd_play(int *fdp, int *portp, const char *query){
 
     /* cek picker singkat (cold start bisa muncul telat); tidak ada picker = tidak nunggu */
     if(picker_visible_cdp(fd)) wait_and_select_profile(fd, 1500);
-
-    /* Pastikan UI watch tampil. HANYA jika masih di home: set hash watch.
-       Catatan: hash change bisa memicu pemilih profil pada beberapa kondisi,
-       jadi kita tangani picker lagi kalau muncul. */
-    char *hash = eval_value(fd, "location.hash||''", 3000);
-    int hash_watch = (hash && strstr(hash,"watch")!=NULL);
-    if(hash) free(hash);
-    if(!hash_watch){
-        char hrefexpr[512];
-        snprintf(hrefexpr,sizeof(hrefexpr), "(function(){try{location.hash='#/watch?v=%s'; return 'set';}catch(e){return String(e);}})()", id);
-        char *r3 = eval_value(fd, hrefexpr, 3000); if(r3) free(r3);
-        for(int i=0;i<4;i++){
-            sleep_ms(300);
-            if(picker_visible_cdp(fd)){
-                fprintf(stderr,"[tvplay] pemilih profil muncul setelah navigasi watch, pilih profil\n");
-                try_select_profile(fd);
-                sleep_ms(800);
-                break;
-            }
-        }
-        char hrefexpr2[512];
-        snprintf(hrefexpr2,sizeof(hrefexpr2), "(function(){try{if(location.hash.indexOf('watch')<0){location.hash='#/watch?v=%s';return 'reset';}return 'ok';}catch(e){return String(e);}})()", id);
-        char *r5 = eval_value(fd, hrefexpr2, 3000); if(r5) free(r5);
-    }
 
     /* verifikasi adaptif: berhenti begitu yakin sudah main (bukan 5x sleep 2s) */
     pstate s; memset(&s,0,sizeof(s));
@@ -2034,7 +2073,6 @@ static int wait_watch_target(int fd, const char *id){
    splash, dan layer video langsung terpasang. Butuh teks query asli. */
 static int open_watch_search(int fd, const char *id, const char *query){
     if(!query || !*query) return -1;
-    if(looks_like_video_id(query)) return -1;
     char *urlid=extract_video_id_from_url(query);
     if(urlid){ free(urlid); return -1; }
 
@@ -2085,11 +2123,14 @@ static int open_watch_search(int fd, const char *id, const char *query){
     return -1;
 }
 
+/* reload ke beranda (bukan langsung ke route watch): route watch hasil reload
+   hanya memasang player tanpa UI (layar hitam/blank), sedangkan beranda normal
+   lalu kartu/pencarian membuka watch utuh. */
 static int open_watch(int fd, const char *id, double pos, int quick){
-    char expr[512];
-    snprintf(expr,sizeof(expr),
-        "(function(){try{history.replaceState(null,'','#/watch?v=%s');location.reload();return 'reload';}"
-        "catch(e){return String(e);}})()", id);
+    (void)id;
+    static const char expr[] =
+        "(function(){try{history.replaceState(null,'','#/');location.reload();return 'reload';}"
+        "catch(e){return String(e);}})()";
     g_last_open_reload=0;
     /* Cek kartu di beranda singkat saja: kalau tidak ada, jalur pencarian jauh
        lebih cepat daripada menunggu feed beranda (cold start). */
@@ -2117,6 +2158,16 @@ static int open_watch(int fd, const char *id, double pos, int quick){
     }
     if(!ready){ fprintf(stderr,"[tvplay] player API belum siap setelah reload\n"); return -1; }
     if(picker_visible_cdp(fd)){ try_select_profile(fd); sleep_ms(500); }
+    if(open_watch_native(fd,id,pos,0)==0){
+        g_last_open_reload=0;   /* beranda + kartu = layar normal, bukan layar hitam */
+        fprintf(stderr,"[tvplay] watch dibuka via kartu beranda setelah reload\n");
+        return 0;
+    }
+    if(g_query_text && open_watch_search(fd,id,g_query_text)==0){
+        g_last_open_reload=0;
+        fprintf(stderr,"[tvplay] watch dibuka via pencarian setelah reload\n");
+        return 0;
+    }
     return load_at(fd,id,pos);
 }
 
