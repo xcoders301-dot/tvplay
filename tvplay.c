@@ -1,0 +1,1335 @@
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+static const char *TV_HOST = "192.168.1.6";
+static const char *CACHE_PATH = "/root/tv/data/cdp_port";
+static const char *TOKEN_PATH = "/root/opencode/samsung_tv_token.json";
+static const char *APP_ID = "xvvl3S1bvH.TizenBrewStandalone";
+static const char *LAST_VID_PATH = "/root/tv/data/last_vid";
+static const char *LOOP_PATH = "/root/tv/data/loop";
+static int SCAN_LO = 30000;
+static int SCAN_HI = 50000;
+static int SCAN_BATCH = 2048;
+static int TV_DMR_PORT = 9197;
+static int OPT_LOOP = -1;   /* -1=ikuti state file, 1=on, 0=off */
+
+static void die(const char *msg){ fprintf(stderr,"error: %s\n",msg); exit(1); }
+static void die2(const char *a,const char *b){ fprintf(stderr,"error: %s: %s\n",a,b); exit(1); }
+
+static int connect_tcp(const char *host, int port, int timeout_ms){
+    struct sockaddr_in sa; memset(&sa,0,sizeof(sa));
+    sa.sin_family = AF_INET; sa.sin_port = htons(port);
+    if(inet_pton(AF_INET, host, &sa.sin_addr)!=1) return -1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if(fd<0) return -1;
+    int flags = fcntl(fd,F_GETFL,0); fcntl(fd,F_SETFL,flags|O_NONBLOCK);
+    int r = connect(fd,(struct sockaddr*)&sa,sizeof(sa));
+    if(r<0 && errno!=EINPROGRESS){ close(fd); return -1; }
+    fd_set wf; FD_ZERO(&wf); FD_SET(fd,&wf);
+    struct timeval tv; tv.tv_sec=timeout_ms/1000; tv.tv_usec=(timeout_ms%1000)*1000;
+    r = select(fd+1,NULL,&wf,NULL,&tv);
+    if(r<=0){ close(fd); return -1; }
+    int err=0; socklen_t el=sizeof(err); getsockopt(fd,SOL_SOCKET,SO_ERROR,&err,&el);
+    if(err){ close(fd); return -1; }
+    fcntl(fd,F_SETFL,flags);
+    struct timeval rtv; rtv.tv_sec=5; rtv.tv_usec=0;
+    setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&rtv,sizeof(rtv));
+    setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&rtv,sizeof(rtv));
+    return fd;
+}
+
+static int send_all(int fd,const void *buf,size_t len){
+    const char *p=buf; while(len>0){ ssize_t n=send(fd,p,len,0); if(n<=0) return -1; p+=n; len-=n; } return 0;
+}
+
+static char *http_get(const char *host,int port,const char *path){
+    int fd=connect_tcp(host,port,2000); if(fd<0) return NULL;
+    char req[512]; snprintf(req,sizeof(req),"GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",path,host,port);
+    if(send_all(fd,req,strlen(req))<0){ close(fd); return NULL; }
+    size_t cap=65536, len=0; char *buf=malloc(cap); if(!buf){close(fd);return NULL;}
+    for(;;){
+        if(len+4096>cap){ cap*=2; char *nb=realloc(buf,cap); if(!nb){free(buf);close(fd);return NULL;} buf=nb; }
+        ssize_t n=recv(fd,buf+len,cap-len-1,0); if(n<=0) break; len+=n;
+    }
+    close(fd); buf[len]=0;
+    char *body=strstr(buf,"\r\n\r\n"); if(!body){ free(buf); return NULL; }
+    body+=4;
+    char *out=strdup(body); free(buf); return out;
+}
+
+static int http_post(const char *host,int port,const char *path,const char *auth_header){
+    int fd=connect_tcp(host,port,4000); if(fd<0) return -1;
+    char req[1024];
+    if(auth_header && *auth_header){
+        snprintf(req,sizeof(req),"POST %s HTTP/1.1\r\nHost: %s:%d\r\nAuthorization: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",path,host,port,auth_header);
+    } else {
+        snprintf(req,sizeof(req),"POST %s HTTP/1.1\r\nHost: %s:%d\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",path,host,port);
+    }
+    if(send_all(fd,req,strlen(req))<0){ close(fd); return -1; }
+    char buf[2048]; size_t len=0;
+    while(len+1<sizeof(buf)){
+        ssize_t n=recv(fd,buf+len,sizeof(buf)-1-len,0); if(n<=0) break; len+=n; buf[len]=0; if(strstr(buf,"\r\n\r\n")) { /* drain a bit */ break; }
+    }
+    close(fd);
+    /* consider 2xx success */
+    return (strstr(buf," 200 ")||strstr(buf," 201 ")||strstr(buf," 204 ")) ? 0 : -2;
+}
+
+static char *http_post_soap(const char *host,int port,const char *path,const char *action,const char *body_xml){
+    int fd=connect_tcp(host,port,4000); if(fd<0) return NULL;
+    char hdr[1024];
+    int blen=(int)strlen(body_xml);
+    snprintf(hdr,sizeof(hdr),
+        "POST %s HTTP/1.1\r\nHost: %s:%d\r\nContent-Type: text/xml; charset=\"utf-8\"\r\n"
+        "SOAPACTION: \"urn:schemas-upnp-org:service:RenderingControl:1#%s\"\r\n"
+        "Content-Length: %d\r\nConnection: close\r\n\r\n", path, host, port, action, blen);
+    if(send_all(fd,hdr,strlen(hdr))<0){ close(fd); return NULL; }
+    if(send_all(fd,body_xml,blen)<0){ close(fd); return NULL; }
+    size_t cap=16384,len=0; char *buf=malloc(cap); if(!buf){close(fd);return NULL;}
+    for(;;){
+        if(len+4096>cap){ cap*=2; char *nb=realloc(buf,cap); if(!nb){free(buf);close(fd);return NULL;} buf=nb; }
+        ssize_t n=recv(fd,buf+len,cap-len-1,0); if(n<=0) break; len+=n;
+    }
+    close(fd); buf[len]=0;
+    char *body=strstr(buf,"\r\n\r\n");
+    char *out=strdup(body?body+4:buf); free(buf); return out;
+}
+
+static int xml_get_tag_int(const char *xml, const char *tag, int *out){
+    char open[128], close[128];
+    snprintf(open,sizeof(open),"<%s>",tag);
+    snprintf(close,sizeof(close),"</%s>",tag);
+    const char *p=strstr(xml,open); if(!p) return 0;
+    p+=strlen(open);
+    const char *q=strstr(p,close); if(!q) return 0;
+    char tmp[64]; size_t n=q-p; if(n>=sizeof(tmp)) n=sizeof(tmp)-1;
+    memcpy(tmp,p,n); tmp[n]=0;
+    *out=atoi(tmp); return 1;
+}
+
+static char *soap_rendering_action(const char *action, const char *args){
+    const char *tpl = "<?xml version=\"1.0\"?>"
+        "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+        "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
+        "<s:Body><u:%s xmlns:u=\"urn:schemas-upnp-org:service:RenderingControl:1\">"
+        "<InstanceID>0</InstanceID>%s</u:%s></s:Body></s:Envelope>";
+    size_t cap=strlen(tpl)+strlen(action)*2+strlen(args)+64;
+    char *body=malloc(cap); if(!body) return NULL;
+    snprintf(body,cap,tpl,action,args,action);
+    char *resp=http_post_soap(TV_HOST, TV_DMR_PORT, "/upnp/control/RenderingControl1", action, body);
+    free(body);
+    return resp;
+}
+
+static int cmd_vol(int argc, char **argv, int argi){
+    /* tvplay vol [get] | tvplay vol <0-100> */
+    if(argi>=argc || !strcmp(argv[argi],"get")){
+        char *r=soap_rendering_action("GetVolume","<Channel>Master</Channel>");
+        if(!r){ fprintf(stderr,"error: gagal GetVolume (UPnP %s:%d)\n", TV_HOST, TV_DMR_PORT); return 1; }
+        int v=-1; if(!xml_get_tag_int(r,"CurrentVolume",&v)){
+            /* try without namespace issues - tag may be prefixed? usually not in body */
+            fprintf(stderr,"error: respons GetVolume tidak dipahami\n%s\n", r); free(r); return 1;
+        }
+        free(r);
+        /* also get mute */
+        char *r2=soap_rendering_action("GetMute","<Channel>Master</Channel>");
+        int m=-1; if(r2){ xml_get_tag_int(r2,"CurrentMute",&m); free(r2); }
+        if(m>=0) printf("volume=%d mute=%d\n", v, m);
+        else printf("volume=%d\n", v);
+        return 0;
+    }
+    /* set */
+    const char *val=argv[argi];
+    char *end=NULL; long n=strtol(val,&end,10);
+    if(!end || *end!='\0' || n<0 || n>100){
+        fprintf(stderr,"error: volume harus angka 0-100 (atau 'get')\n"); return 2;
+    }
+    char args[128]; snprintf(args,sizeof(args),"<Channel>Master</Channel><DesiredVolume>%ld</DesiredVolume>", n);
+    char *r=soap_rendering_action("SetVolume", args);
+    if(!r){ fprintf(stderr,"error: gagal SetVolume (UPnP %s:%d)\n", TV_HOST, TV_DMR_PORT); return 1; }
+    free(r);
+    /* confirm */
+    char *r2=soap_rendering_action("GetVolume","<Channel>Master</Channel>");
+    int v=-1; if(r2){ xml_get_tag_int(r2,"CurrentVolume",&v); free(r2); }
+    printf("volume=%ld ok (now %d)\n", n, v);
+    return 0;
+}
+
+static int cmd_mute(int argc, char **argv, int argi){
+    if(argi>=argc || !strcmp(argv[argi],"get")){
+        char *r=soap_rendering_action("GetMute","<Channel>Master</Channel>");
+        if(!r){ fprintf(stderr,"error: gagal GetMute\n"); return 1; }
+        int m=-1; xml_get_tag_int(r,"CurrentMute",&m); free(r);
+        printf("mute=%d\n", m); return 0;
+    }
+    const char *val=argv[argi];
+    int m = (!strcmp(val,"1")||!strcmp(val,"on")||!strcmp(val,"true")) ? 1 :
+            (!strcmp(val,"0")||!strcmp(val,"off")||!strcmp(val,"false")) ? 0 : -1;
+    if(m<0){ fprintf(stderr,"error: mute harus 0|1|on|off\n"); return 2; }
+    char args[128]; snprintf(args,sizeof(args),"<Channel>Master</Channel><DesiredMute>%d</DesiredMute>", m);
+    char *r=soap_rendering_action("SetMute", args);
+    if(!r){ fprintf(stderr,"error: gagal SetMute\n"); return 1; }
+    free(r);
+    char *r2=soap_rendering_action("GetMute","<Channel>Master</Channel>");
+    int now=-1; if(r2){ xml_get_tag_int(r2,"CurrentMute",&now); free(r2); }
+    printf("mute=%d ok (now %d)\n", m, now);
+    return 0;
+}
+
+static int port_alive(int port){
+    char *b=http_get(TV_HOST,port,"/json/version");
+    if(!b) return 0; int ok=(strstr(b,"webSocketDebuggerUrl")!=NULL); free(b); return ok;
+}
+
+/* extract first ws:// URL for a page whose url contains "youtube.com" (prefer) or any page */
+static char *find_ws_url(int port){
+    char *b=http_get(TV_HOST,port,"/json/list"); if(!b) return NULL;
+    /* find page objects; prefer youtube */
+    char *best=NULL; char *fallback=NULL;
+    char *p=b;
+    while((p=strstr(p,"\"webSocketDebuggerUrl\""))!=NULL){
+        char *q=strchr(p,':'); if(!q) break; q=strchr(q,'"'); if(!q) break; q++;
+        char *end=strchr(q,'"'); if(!end) break;
+        size_t l=end-q;
+        char *url=malloc(l+1); memcpy(url,q,l); url[l]=0;
+        /* find enclosing object context: look backwards/forwards for "type":"page" and "url" */
+        /* crude: check window around this match */
+        char win_start[8]; (void)win_start;
+        /* search forward from end for type/page within next 400 chars */
+        char *ctx_start=p; while(ctx_start>b && (p-ctx_start)<800) ctx_start--;
+        char *ctx_end=end+800; /* bounded by string end anyway */
+        /* determine if this object is a page and if youtube */
+        /* look for "type" near */
+        char *typep=strstr(end, "\"type\""); int is_page=0; int is_yt=0;
+        if(typep && (typep-end) < 300){ is_page = (strstr(typep, "\"page\"")!=NULL && (strstr(typep,"\"page\"")-typep) < 20); }
+        /* also look backward for type */
+        if(!is_page){
+            char *tb=ctx_start; char *last=NULL; while((tb=strstr(tb,"\"type\"")) && tb<p){ last=tb; tb++; }
+            if(last && (p-last)<400) is_page = (strstr(last,"\"page\"")!=NULL && (strstr(last,"\"page\"")-last) < 20);
+        }
+        /* look for youtube in nearby url field */
+        char *urlp=strstr(end,"\"url\""); if(urlp && (urlp-end)<400){ is_yt = (strstr(urlp,"youtube.com")!=NULL && ((strstr(urlp,"youtube.com")-urlp) < 300)); }
+        if(!is_yt){ char *ub=ctx_start; char *lastu=NULL; while((ub=strstr(ub,"\"url\""))&&ub<p){lastu=ub;ub++;} if(lastu && (p-lastu)<800) is_yt=(strstr(lastu,"youtube.com")!=NULL && ((strstr(lastu,"youtube.com")-lastu)<400)); }
+        if(is_page){
+            if(is_yt && !best) best=url;
+            else if(!fallback) fallback=url;
+            else free(url);
+        } else {
+            free(url);
+        }
+        p=end;
+    }
+    free(b);
+    if(best){ if(fallback) free(fallback); return best; }
+    return fallback;
+}
+
+static int read_cache_port(void){
+    FILE *f=fopen(CACHE_PATH,"r"); if(!f) return 0; int p=0; fscanf(f,"%d",&p); fclose(f); return p;
+}
+static void write_cache_port(int port){
+    FILE *f=fopen(CACHE_PATH,"w"); if(!f) return; fprintf(f,"%d\n",port); fclose(f);
+}
+
+static int read_small_file(const char *path, char *out, size_t outsz){
+    if(!out || outsz==0) return 0;
+    out[0]=0;
+    FILE *f=fopen(path,"r"); if(!f) return 0;
+    size_t n=fread(out,1,outsz-1,f); fclose(f);
+    if(n==(size_t)-1) n=0;
+    out[n]=0;
+    while(n>0 && (out[n-1]=='\n'||out[n-1]=='\r'||out[n-1]==' ')) out[--n]=0;
+    return n>0;
+}
+static void write_small_file(const char *path, const char *val){
+    FILE *f=fopen(path,"w"); if(!f) return; fputs(val,f); fputc('\n',f); fclose(f);
+}
+static int saved_loop(void){ char b[32]; if(!read_small_file(LOOP_PATH,b,sizeof(b))) return -1; return (b[0]=='1')?1:0; }
+
+static int scan_for_port(void){
+    /* fast scan: connect nonblocking dalam batch besar, lalu cek /json/list hanya untuk port yang tersambung */
+    int found[64]; int nfound=0;
+    int batch=SCAN_BATCH;
+    if(batch<64) batch=64;
+    for(int base=SCAN_LO;base<SCAN_HI && nfound==0;base+=batch){
+        int hi2=base+batch; if(hi2>SCAN_HI) hi2=SCAN_HI;
+        int fds[4096]; int ports[4096]; int nf=0;
+        for(int p=base;p<hi2;p++){
+            struct sockaddr_in sa; memset(&sa,0,sizeof(sa));
+            sa.sin_family=AF_INET; sa.sin_port=htons(p); inet_pton(AF_INET,TV_HOST,&sa.sin_addr);
+            int fd=socket(AF_INET,SOCK_STREAM,0); if(fd<0) continue;
+            int flags=fcntl(fd,F_GETFL,0); fcntl(fd,F_SETFL,flags|O_NONBLOCK);
+            int r=connect(fd,(struct sockaddr*)&sa,sizeof(sa));
+            if(r==0){ fds[nf]=fd; ports[nf]=p; nf++; }
+            else if(errno==EINPROGRESS){ fds[nf]=fd; ports[nf]=p; nf++; }
+            else { close(fd); }
+        }
+        if(nf==0) continue;
+        struct timeval tv; tv.tv_sec=0; tv.tv_usec=150000; /* 150ms per batch */
+        fd_set wf; FD_ZERO(&wf); int maxfd=-1;
+        for(int i=0;i<nf;i++){ FD_SET(fds[i],&wf); if(fds[i]>maxfd) maxfd=fds[i]; }
+        select(maxfd+1,NULL,&wf,NULL,&tv);
+        for(int i=0;i<nf;i++){
+            int err=0; socklen_t el=sizeof(err); getsockopt(fds[i],SOL_SOCKET,SO_ERROR,&err,&el);
+            if(err==0 && FD_ISSET(fds[i],&wf)) {
+                /* connected - check if it serves /json/list with page */
+                /* do blocking http check */
+                int flags=fcntl(fds[i],F_GETFL,0); fcntl(fds[i],F_SETFL,flags & ~O_NONBLOCK);
+                close(fds[i]);
+                char *lst=http_get(TV_HOST,ports[i],"/json/list");
+                if(lst){ if(strstr(lst,"\"type\"") && strstr(lst,"\"page\"")){ found[nfound++]=ports[i]; free(lst); break; } free(lst); }
+            } else {
+                close(fds[i]);
+            }
+        }
+        /* close remaining? we closed in loop */
+    }
+    if(nfound>0) return found[0];
+    return 0;
+}
+
+/* --- minimal websocket (RFC6455) client, text frames, masked --- */
+static int ws_connect_url(const char *wsurl){
+    /* ws://host:port/path */
+    if(strncmp(wsurl,"ws://",5)!=0) return -1;
+    const char *h=wsurl+5; const char *slash=strchr(h,'/'); if(!slash) return -1;
+    char hostport[128]; size_t hl=slash-h; if(hl>=sizeof(hostport)) return -1;
+    memcpy(hostport,h,hl); hostport[hl]=0;
+    char host[128]; int port=80;
+    char *col=strchr(hostport,':');
+    if(col){ *col=0; strncpy(host,hostport,sizeof(host)-1); host[sizeof(host)-1]=0; port=atoi(col+1); }
+    else { strncpy(host,hostport,sizeof(host)-1); host[sizeof(host)-1]=0; }
+    int fd=connect_tcp(host,port,3000); if(fd<0) return -1;
+    const char *key="dGhlIHNhbXBsZSBub25jZQ=="; /* fixed is fine for local devtools */
+    char req[1024];
+    snprintf(req,sizeof(req),
+        "GET %s HTTP/1.1\r\n"
+        "Host: %s:%d\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: %s\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "Origin: http://%s\r\n"
+        "\r\n", slash, host, port, key, host);
+    if(send_all(fd,req,strlen(req))<0){ close(fd); return -1; }
+    /* read response headers */
+    char buf[4096]; size_t len=0;
+    while(len+1<sizeof(buf)){
+        ssize_t n=recv(fd,buf+len,sizeof(buf)-1-len,0); if(n<=0){ close(fd); return -1; }
+        len+=n; buf[len]=0;
+        if(strstr(buf,"\r\n\r\n")) break;
+    }
+    if(!strstr(buf," 101 ")) { close(fd); return -1; }
+    return fd;
+}
+
+static int ws_send_text(int fd, const char *msg){
+    size_t mlen=strlen(msg);
+    unsigned char hdr[14]; size_t hlen=0;
+    hdr[0]=0x81; /* FIN + text */
+    if(mlen<126){ hdr[1]=0x80 | (unsigned char)mlen; hlen=2; }
+    else if(mlen < 65536){ hdr[1]=0x80 | 126; hdr[2]=(mlen>>8)&0xff; hdr[3]=mlen&0xff; hlen=4; }
+    else { hdr[1]=0x80 | 127; for(int i=0;i<8;i++) hdr[2+i]= (mlen >> (56-8*i)) & 0xff; hlen=10; }
+    unsigned char mask[4] = {0x11,0x22,0x33,0x44};
+    memcpy(hdr+hlen,mask,4); hlen+=4;
+    if(send_all(fd,hdr,hlen)<0) return -1;
+    unsigned char *payload=malloc(mlen); if(!payload) return -1;
+    for(size_t i=0;i<mlen;i++) payload[i]=((unsigned char)msg[i]) ^ mask[i%4];
+    int r=send_all(fd,payload,mlen); free(payload); return r;
+}
+
+static char *ws_recv_text(int fd, int timeout_ms){
+    /* returns malloc'd payload (text) or NULL */
+    struct timeval tv; tv.tv_sec=timeout_ms/1000; tv.tv_usec=(timeout_ms%1000)*1000;
+    setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));
+    for(;;){
+        unsigned char hdr[2];
+        ssize_t n=recv(fd,hdr,2,MSG_WAITALL); if(n!=2) return NULL;
+        int fin=(hdr[0]&0x80)!=0; int op=hdr[0]&0x0f; int masked=(hdr[1]&0x80)!=0;
+        unsigned long long plen = hdr[1]&0x7f;
+        if(plen==126){ unsigned char ext[2]; if(recv(fd,ext,2,MSG_WAITALL)!=2) return NULL; plen=(ext[0]<<8)|ext[1]; }
+        else if(plen==127){ unsigned char ext[8]; if(recv(fd,ext,8,MSG_WAITALL)!=8) return NULL; plen=0; for(int i=0;i<8;i++) plen=(plen<<8)|ext[i]; }
+        unsigned char mkey[4]={0}; if(masked){ if(recv(fd,mkey,4,MSG_WAITALL)!=4) return NULL; }
+        char *payload=malloc((size_t)plen+1); if(!payload) return NULL;
+        size_t got=0; while(got<plen){ ssize_t r=recv(fd,payload+got,(size_t)plen-got,0); if(r<=0){ free(payload); return NULL; } got+=r; }
+        if(masked) for(size_t i=0;i<plen;i++) payload[i]^=mkey[i%4];
+        payload[plen]=0;
+        if(op==0x9){ /* ping -> pong */
+            /* send pong */
+            unsigned char ph[6]; ph[0]=0x8A; ph[1]=0x80|(unsigned char)(plen<126?plen:0); /* only small pings expected */
+            /* simple: just ignore and free; TV may not care */
+            free(payload); continue;
+        }
+        if(op==0xA){ free(payload); continue; } /* pong */
+        if(op==0x8){ free(payload); return NULL; } /* close */
+        if(op==0x1){ return payload; } /* text */
+        /* other */
+        free(payload);
+        (void)fin;
+    }
+}
+
+static int g_id=0;
+static int get_port(void);
+static char *cdp_call(int fd, const char *method, const char *params_json, int timeout_ms){
+    char msg[65536];
+    g_id++;
+    snprintf(msg,sizeof(msg),"{\"id\":%d,\"method\":\"%s\",\"params\":%s}", g_id, method, params_json?params_json:"{}");
+    if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[debug] send id=%d method=%s\n", g_id, method);
+    if(ws_send_text(fd,msg)<0){ if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[debug] send fail\n"); return NULL; }
+    /* read until matching id (skip console/event noise) */
+    for(int i=0;i<400;i++){
+        char *r=ws_recv_text(fd,timeout_ms);
+        if(!r){ if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[debug] recv null at i=%d\n",i); return NULL; }
+        char needle[64]; snprintf(needle,sizeof(needle),"\"id\":%d",g_id);
+        if(strstr(r,needle)) {
+            if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[debug] match %s\n", needle);
+            return r;
+        }
+        /* skip event */
+        free(r);
+    }
+    if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[debug] no match for id=%d\n", g_id);
+    return NULL;
+}
+
+static char *cdp_eval(int fd, const char *expr, int timeout_ms){
+    /* build JSON params */
+    /* escape expr */
+    size_t el=strlen(expr);
+    size_t cap=el*6 + 256;
+    char *esc=malloc(cap); if(!esc) return NULL;
+    size_t j=0;
+    for(size_t i=0;i<el;i++){
+        unsigned char c=(unsigned char)expr[i];
+        if(c=='"'||c=='\\'){ esc[j++]='\\'; esc[j++]=c; }
+        else if(c=='\n'){ esc[j++]='\\'; esc[j++]='n'; }
+        else if(c=='\r'){ esc[j++]='\\'; esc[j++]='r'; }
+        else if(c=='\t'){ esc[j++]='\\'; esc[j++]='t'; }
+        else if(c<0x20){ char tmp[8]; snprintf(tmp,sizeof(tmp),"\\u%04x",c); size_t tl=strlen(tmp); memcpy(esc+j,tmp,tl); j+=tl; }
+        else { esc[j++]=c; }
+        if(j+16 > cap){ cap*=2; char *nb=realloc(esc,cap); if(!nb){free(esc);return NULL;} esc=nb; }
+    }
+    esc[j]=0;
+    char *params=malloc(j+256); if(!params){free(esc);return NULL;}
+    snprintf(params,j+256,"{\"expression\":\"%s\",\"returnByValue\":true,\"awaitPromise\":true}", esc);
+    free(esc);
+    char *r=cdp_call(fd,"Runtime.evaluate",params,timeout_ms);
+    free(params);
+    return r;
+}
+
+/* very small JSON string extractor: find "key":"value" or "key":number/bool/null */
+static int json_get_string(const char *json, const char *key, char *out, size_t outsz){
+    char needle[256]; snprintf(needle,sizeof(needle),"\"%s\"",key);
+    const char *p=strstr(json,needle); if(!p) return 0;
+    p=strchr(p+strlen(needle),':'); if(!p) return 0; p++;
+    while(*p==' '||*p=='\t'||*p=='\n'||*p=='\r') p++;
+    if(*p=='"'){
+        p++; size_t i=0; while(*p && *p!='"' && i+1<outsz){
+            if(*p=='\\' && p[1]){ p++;
+                if(*p=='n') out[i++]='\n';
+                else if(*p=='t') out[i++]='\t';
+                else if(*p=='r') out[i++]='\r';
+                else out[i++]=*p;
+                p++;
+            } else { out[i++]=*p++; }
+        }
+        out[i]=0; return 1;
+    } else {
+        /* number/bool/null */
+        size_t i=0; while(*p && *p!=',' && *p!='}' && *p!=']' && !isspace((unsigned char)*p) && i+1<outsz){ out[i++]=*p++; }
+        out[i]=0; return i>0;
+    }
+}
+
+static char *json_unescape_value_string(const char *json){
+    /* extracts result.result.value which is a JSON-string containing our returned JSON */
+    /* find "value":"..." at the deepest level of result */
+    /* look for "value":" */
+    const char *p=strstr(json,"\"value\""); if(!p) return NULL;
+    p=strchr(p+7,':'); if(!p) return NULL; p++; while(*p==' '||*p=='\t'||*p=='\r'||*p=='\n') p++;
+    if(*p!='"') {
+        /* maybe not a string (number/bool/object) - return raw token */
+        const char *s=p; size_t n=0; while(*p && *p!=',' && *p!='}' && *p!=']' && n<65535){p++;n++;}
+        char *o=malloc(n+1); memcpy(o,s,n); o[n]=0; return o;
+    }
+    p++; /* inside string */
+    size_t cap=4096,n=0; char *o=malloc(cap); if(!o) return NULL;
+    while(*p && *p!='"'){
+        char ch;
+        if(*p=='\\' && p[1]){
+            p++;
+            switch(*p){
+                case 'n': ch='\n'; break;
+                case 't': ch='\t'; break;
+                case 'r': ch='\r'; break;
+                case '"': ch='"'; break;
+                case '\\': ch='\\'; break;
+                case 'u': {
+                    /* simple: decode basic ascii bmp */
+                    unsigned int v=0; for(int k=0;k<4 && isxdigit((unsigned char)p[1]);k++){ p++; char c=*p; v<<=4; if(c>='0'&&c<='9')v|=c-'0'; else if(c>='a'&&c<='f')v|=10+c-'a'; else if(c>='A'&&c<='F')v|=10+c-'A'; }
+                    if(v < 0x80) ch=(char)v; else ch='?';
+                    p++; goto store;
+                }
+                default: ch=*p; break;
+            }
+            p++;
+        } else { ch=*p++; }
+        store:
+        if(n+2>=cap){ cap*=2; char *nb=realloc(o,cap); if(!nb){free(o);return NULL;} o=nb; }
+        o[n++]=ch;
+    }
+    o[n]=0; return o;
+}
+
+static char *eval_value(int fd, const char *expr, int timeout_ms){
+    char *r = cdp_eval(fd, expr, timeout_ms);
+    if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[debug] raw=%s\n", r?r:"(null)");
+    if(!r) return NULL;
+    /* check exception */
+    if(strstr(r,"\"exceptionDetails\"")){
+        /* return the raw for debugging */
+        char *out=strdup(r); free(r); return out;
+    }
+    char *v=json_unescape_value_string(r);
+    if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[debug] val=%s\n", v?v:"(null)");
+    free(r);
+    return v; /* may be NULL */
+}
+
+static char *run_cmd_capture(const char *cmd){
+    FILE *p=popen(cmd,"r"); if(!p) return NULL;
+    size_t cap=65536,n=0; char *buf=malloc(cap); if(!buf){pclose(p);return NULL;}
+    for(;;){
+        if(n+4096>cap){ cap*=2; char *nb=realloc(buf,cap); if(!nb){free(buf);pclose(p);return NULL;} buf=nb; }
+        size_t r=fread(buf+n,1,cap-n-1,p); if(r==0) break; n+=r;
+    }
+    buf[n]=0; pclose(p); return buf;
+}
+
+static int looks_like_video_id(const char *s){
+    /* 11 chars, [A-Za-z0-9_-] */
+    size_t n=strlen(s); if(n!=11) return 0;
+    for(size_t i=0;i<n;i++){ char c=s[i]; if(!(isalnum((unsigned char)c)||c=='_'||c=='-')) return 0; }
+    return 1;
+}
+
+static char *extract_video_id_from_url(const char *s){
+    const char *p=strstr(s,"v=");
+    if(p){ p+=2; char id[16]; int i=0; while(p[i] && p[i]!='&' && p[i]!=' ' && p[i]!='\n' && i<11){ id[i]=p[i]; i++; } id[i]=0; if(looks_like_video_id(id)) return strdup(id); }
+    /* youtu.be/ */
+    p=strstr(s,"youtu.be/"); if(p){ p+=9; char id[16]; int i=0; while(p[i] && p[i]!='?' && p[i]!='&' && p[i]!=' ' && p[i]!='\n' && i<11){ id[i]=p[i]; i++; } id[i]=0; if(looks_like_video_id(id)) return strdup(id); }
+    return NULL;
+}
+
+static void url_encode(const char *in, char *out, size_t outsz){
+    static const char *hex="0123456789ABCDEF";
+    size_t j=0;
+    for(size_t i=0; in[i] && j+4<outsz; i++){
+        unsigned char c=(unsigned char)in[i];
+        if(isalnum(c)||c=='-'||c=='_'||c=='.'||c=='~'){ out[j++]=c; }
+        else if(c==' '){ out[j++]='+'; }
+        else { out[j++]='%'; out[j++]=hex[c>>4]; out[j++]=hex[c&15]; }
+    }
+    out[j]=0;
+}
+
+static char *resolve_query_to_id(const char *query){
+    /* jika sudah id atau url, langsung */
+    if(looks_like_video_id(query)) return strdup(query);
+    char *from_url = extract_video_id_from_url(query);
+    if(from_url) return from_url;
+
+    /* satu proses curl + parsing di C (tanpa pipe grep/sed/head) */
+    char enc[1024]; url_encode(query, enc, sizeof(enc));
+    char cmd[2048];
+    snprintf(cmd,sizeof(cmd),
+        "curl -sfL --max-time 8 --compressed -A 'Mozilla/5.0 (SMART-TV; LINUX; Tizen 10.0)' "
+        "'https://www.youtube.com/results?search_query=%s&hl=id&persist_hl=1' 2>/dev/null", enc);
+    char *out = run_cmd_capture(cmd);
+    if(!out) return NULL;
+    char *p=out;
+    while((p=strstr(p,"\"videoId\":\""))!=NULL){
+        p+=11;
+        char id[16]; int i=0;
+        while(p[i] && p[i]!='"' && i<11){ id[i]=p[i]; i++; }
+        id[i]=0;
+        if(looks_like_video_id(id)){
+            char *r=strdup(id); free(out); return r;
+        }
+    }
+    free(out);
+    return NULL;
+}
+
+static void sleep_ms(int ms){ struct timespec ts; ts.tv_sec=ms/1000; ts.tv_nsec=(ms%1000)*1000000L; nanosleep(&ts,NULL); }
+
+typedef struct {
+    char vid[64];
+    char title[256];
+    char vis[24];
+    double t, dur;
+    int paused;   /* -1 unknown, 1 paused, 0 playing */
+    int rs;       /* video.readyState */
+    int loop;     /* -1 unknown */
+} pstate;
+
+/* satu roundtrip CDP: visibilitas webview + status player + loop */
+static int read_state(int fd, pstate *s){
+    if(!s) return -1;
+    memset(s,0,sizeof(*s));
+    s->paused=-1; s->loop=-1; s->rs=-1;
+    const char *expr =
+        "(function(){try{"
+        "var g=window._yttv&&window._yttv.Gn;"
+        "var o={vid:'',t:0,dur:0,paused:null,title:'',vis:(document.visibilityState||''),rs:-1,loop:null};"
+        "var v=document.querySelector('video'); if(v){o.rs=v.readyState;}"
+        "if(g){"
+        "  try{var vd=g.getVideoData&&g.getVideoData(); if(vd&&vd.video_id) o.vid=vd.video_id; if(vd&&vd.title) o.title=vd.title;}catch(e){}"
+        "  try{if(g.getCurrentTime) o.t=g.getCurrentTime();}catch(e){}"
+        "  try{if(g.getDuration) o.dur=g.getDuration();}catch(e){}"
+        "  try{if(g.getPlayerState) o.paused=(g.getPlayerState()!==1);}catch(e){}"
+        "  try{if(g.getLoopVideo) o.loop=!!g.getLoopVideo();}catch(e){}"
+        "}"
+        "if(!o.title){try{o.title=(document.title||'').slice(0,200);}catch(e){}"
+        "  if(o.title==='YouTube') o.title='';"
+        "}"
+        "if(!o.vid){try{var u=new URL(location.href); o.vid=u.searchParams.get('v')||'';}catch(e){}}"
+        "return JSON.stringify(o);"
+        "}catch(e){return JSON.stringify({err:String(e).slice(0,120)});}})()";
+    char *v = eval_value(fd, expr, 4000);
+    if(!v) return -1;
+    char tmp[512];
+    if(json_get_string(v,"vid",tmp,sizeof(tmp))){ strncpy(s->vid,tmp,sizeof(s->vid)-1); }
+    if(json_get_string(v,"title",tmp,sizeof(tmp))){ strncpy(s->title,tmp,sizeof(s->title)-1); }
+    if(json_get_string(v,"vis",tmp,sizeof(tmp))){ strncpy(s->vis,tmp,sizeof(s->vis)-1); }
+    if(json_get_string(v,"t",tmp,sizeof(tmp))) s->t=atof(tmp);
+    if(json_get_string(v,"dur",tmp,sizeof(tmp))) s->dur=atof(tmp);
+    if(json_get_string(v,"paused",tmp,sizeof(tmp))){ if(!strcmp(tmp,"true")) s->paused=1; else if(!strcmp(tmp,"false")) s->paused=0; }
+    if(json_get_string(v,"rs",tmp,sizeof(tmp))) s->rs=atoi(tmp);
+    if(json_get_string(v,"loop",tmp,sizeof(tmp))){ if(!strcmp(tmp,"true")) s->loop=1; else if(!strcmp(tmp,"false")) s->loop=0; }
+    free(v);
+    return 0;
+}
+
+static int get_status(int fd, char *vid, size_t vidsz, double *t, double *dur, int *paused, char *title, size_t titlesz){
+    pstate s;
+    if(read_state(fd,&s)<0) return -1;
+    if(vid && vidsz){ strncpy(vid,s.vid,vidsz-1); vid[vidsz-1]=0; }
+    if(title && titlesz){ strncpy(title,s.title,titlesz-1); title[titlesz-1]=0; }
+    if(t) *t=s.t;
+    if(dur) *dur=s.dur;
+    if(paused) *paused=s.paused;
+    return 0;
+}
+
+static char *read_token(void){
+    FILE *f=fopen(TOKEN_PATH,"r"); if(!f) return NULL;
+    fseek(f,0,SEEK_END); long n=ftell(f); if(n<=0||n>65536){fclose(f);return NULL;} fseek(f,0,SEEK_SET);
+    char *buf=malloc(n+1); if(!buf){fclose(f);return NULL;}
+    fread(buf,1,n,f); buf[n]=0; fclose(f);
+    char tmp[1024]; if(json_get_string(buf,"token",tmp,sizeof(tmp))){ free(buf); return strdup(tmp); }
+    free(buf); return NULL;
+}
+
+static int launch_tizenbrew(void){
+    char *tok = read_token();
+    if(!tok){ fprintf(stderr,"[tvplay] token REST tidak terbaca (%s)\n", TOKEN_PATH); return -1; }
+    char auth[1200]; snprintf(auth,sizeof(auth),"Bearer %s", tok); free(tok);
+    char path[256]; snprintf(path,sizeof(path),"/api/v2/applications/%s", APP_ID);
+    int r = http_post(TV_HOST, 8001, path, auth);
+    if(r==0){ fprintf(stderr,"[tvplay] luncurkan TizenBrew (REST)\n"); return 0; }
+    fprintf(stderr,"[tvplay] gagal luncurkan TizenBrew (http %d)\n", r);
+    return -1;
+}
+
+static int ws_has_youtube(int port){
+    char *lst=http_get(TV_HOST,port,"/json/list"); if(!lst) return 0;
+    int ok = (strstr(lst,"youtube.com")!=NULL && strstr(lst,"\"page\"")!=NULL);
+    free(lst); return ok;
+}
+
+static int wait_for_port(int timeout_sec){
+    time_t end=time(NULL)+timeout_sec;
+    int tick=0;
+    while(time(NULL) < end){
+        int p = read_cache_port();
+        if(p>0 && port_alive(p)) return p;
+        if((tick%5)==0){
+            p = scan_for_port();
+            if(p>0){ write_cache_port(p); return p; }
+        }
+        tick++;
+        sleep_ms(200);
+    }
+    return 0;
+}
+
+static void cdp_tap(int fd, int x, int y){
+    char p[256];
+    snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":1,\"buttons\":0,\"type\":\"mouseMoved\"}",x,y);
+    char *r=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(r) free(r);
+    snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":1,\"buttons\":1,\"type\":\"mousePressed\"}",x,y);
+    r=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(r) free(r);
+    snprintf(p,sizeof(p),"{\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":0,\"buttons\":0,\"type\":\"mouseReleased\"}",x,y);
+    r=cdp_call(fd,"Input.dispatchMouseEvent",p,5000); if(r) free(r);
+}
+
+static int wait_for_player_api(int fd, int timeout_ms){
+    int tries = timeout_ms / 500; if(tries < 1) tries = 1;
+    for(int i=0;i<tries;i++){
+        char *v = eval_value(fd, "(function(){var g=window._yttv&&window._yttv.Gn; return (g&&typeof g.loadVideoById==='function')?'1':'0';})()", 5000);
+        int ok = (v && strcmp(v,"1")==0);
+        if(v) free(v);
+        if(ok) return 1;
+        sleep_ms(500);
+    }
+    return 0;
+}
+
+static int ensure_youtube_page(int *fd_inout){
+    int fd=*fd_inout;
+    char *href = eval_value(fd, "location.href", 8000);
+    if(href && strstr(href,"youtube.com")){ free(href); return 0; }
+    if(href) free(href);
+
+    /* try to click TizenTube card on TizenBrew UI */
+    const char *card_js = "(function(){var all=document.querySelectorAll('*'),best=null;"
+        "for(var i=0;i<all.length;i++){var e=all[i],t=(e.textContent||'').replace(/\\\\s+/g,' ').trim();"
+        "if(t.indexOf('TizenTube')<0) continue; var r=e.getBoundingClientRect(); if(r.width<20||r.height<10) continue;"
+        "if(!best||(r.width*r.height)<best.area){best={area:r.width*r.height,x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),t:t.slice(0,40)};}}"
+        "return JSON.stringify(best);})()";
+    char *card = eval_value(fd, card_js, 8000);
+    if(card && strcmp(card,"null")!=0 && strstr(card,"\"x\"")){
+        const char *px=strstr(card,"\"x\":"); const char *py=strstr(card,"\"y\":");
+        int x=px?atoi(px+4):0; int y=py?atoi(py+4):0;
+        if(x>0 && y>0){
+            fprintf(stderr,"[tvplay] klik kartu TizenTube (%d,%d)\n", x,y);
+            cdp_tap(fd,x,y);
+        } else {
+            fprintf(stderr,"[tvplay] kartu TizenTube ditemukan tapi koordinat invalid: %s\n", card);
+            free(card); return -1;
+        }
+    } else {
+        fprintf(stderr,"[tvplay] kartu TizenTube tidak ditemukan (mungkin sudah loading?)\n");
+    }
+    if(card) free(card);
+
+    /* wait for youtube target to appear on same port (poll cepat) */
+    int port = read_cache_port();
+    if(port<=0) port = get_port();
+    fprintf(stderr,"[tvplay] menunggu modul YouTube aktif...\n");
+    for(int i=0;i<120;i++){
+        sleep_ms(250);
+        if(port>0 && ws_has_youtube(port)){
+            fprintf(stderr,"[tvplay] modul YouTube aktif\n");
+            /* reconnect to youtube page */
+            close(fd);
+            char *ws = find_ws_url(port);
+            if(!ws) return -1;
+            int nfd = ws_connect_url(ws); free(ws);
+            if(nfd<0) return -1;
+            *fd_inout = nfd;
+            /* tunggu API player siap (poll, bukan sleep fixed) */
+            wait_for_player_api(nfd, 8000);
+            return 0;
+        }
+        /* maybe port changed */
+        int p2=get_port(); if(p2>0) port=p2;
+    }
+    fprintf(stderr,"[tvplay] timeout menunggu modul YouTube\n");
+    return -1;
+}
+
+static int g_port=0;
+
+static int get_port(void){
+    if(g_port>0 && port_alive(g_port)) return g_port;
+    int p=read_cache_port();
+    if(p>0 && port_alive(p)){ g_port=p; return p; }
+    p=scan_for_port();
+    if(p>0){ write_cache_port(p); g_port=p; return p; }
+    return 0;
+}
+
+static int reconnect_cdp(int *fdp, int *portp){
+    if(*fdp>=0){ close(*fdp); *fdp=-1; }
+    int port=get_port();
+    if(port<=0 && portp && *portp>0) port=*portp;
+    if(port<=0) return -1;
+    char *ws=find_ws_url(port);
+    if(!ws) return -1;
+    int fd=ws_connect_url(ws); free(ws);
+    if(fd<0) return -1;
+    *fdp=fd; if(portp) *portp=port;
+    return 0;
+}
+
+static int connect_cdp(int auto_launch){
+    int port=get_port();
+    if(port<=0){
+        if(!auto_launch){
+            fprintf(stderr,"error: port CDP tidak ditemukan (TizenBrew/YouTube belum jalan?)\n");
+            return -1;
+        }
+        fprintf(stderr,"[tvplay] port CDP tidak ditemukan, mencoba nyalakan TizenBrew...\n");
+        if(launch_tizenbrew()!=0){
+            fprintf(stderr,"error: gagal menyalakan TizenBrew\n");
+            return -1;
+        }
+        fprintf(stderr,"[tvplay] menunggu CDP muncul...\n");
+        port = wait_for_port(45);
+        if(port<=0){ fprintf(stderr,"error: CDP tidak muncul setelah launch TizenBrew\n"); return -1; }
+        g_port=port;
+        fprintf(stderr,"[tvplay] CDP port %d siap\n", port);
+    }
+    char *ws=find_ws_url(port);
+    if(!ws){
+        port=scan_for_port();
+        if(port>0){ write_cache_port(port); g_port=port; ws=find_ws_url(port); }
+    }
+    if(!ws && auto_launch){
+        /* app mungkin sedang boot: poll cepat, bukan sleep 2s tetap */
+        fprintf(stderr,"[tvplay] target page belum ada, menunggu...\n");
+        for(int i=0;i<60 && !ws;i++){
+            sleep_ms(250);
+            int p=get_port(); if(p>0) ws=find_ws_url(p);
+        }
+    }
+    if(!ws){ fprintf(stderr,"error: target page CDP tidak ditemukan\n"); return -1; }
+    int fd=ws_connect_url(ws);
+    if(fd<0){ fprintf(stderr,"error: gagal konek CDP ws %s\n",ws); free(ws); return -1; }
+    free(ws);
+    return fd;
+}
+
+/* 1=visible, 0=hidden, -1=gagal eval (ws mati) */
+static int page_visible_try(int fd){
+    char *v=eval_value(fd,"document.visibilityState||''",1500);
+    if(!v) return -1;
+    int vis = (strcmp(v,"visible")==0);
+    free(v);
+    return vis;
+}
+
+/* kalau webview hidden (app di-minimize), launch TizenBrew lalu tunggu visible */
+static int wake_screen(int *fdp, int *portp){
+    int st=page_visible_try(*fdp);
+    if(st==1) return 0;
+    fprintf(stderr,"[tvplay] webview hidden (minimize) -> launch TizenBrew\n");
+    if(launch_tizenbrew()!=0) return -1;
+    for(int i=0;i<50;i++){
+        sleep_ms(160);
+        st=page_visible_try(*fdp);
+        if(st==1){ fprintf(stderr,"[tvplay] visible lagi (%d ms)\n", (i+1)*160); return 0; }
+        if(st<0 && (i%5)==4){ if(reconnect_cdp(fdp,portp)!=0 && portp) *portp=0; }
+    }
+    fprintf(stderr,"[tvplay] gagal membuat webview visible\n");
+    return -1;
+}
+
+/* terapkan loop; want<0 = ikut state tersimpan (/root/tv/data/loop) */
+static int apply_loop(int fd, int want){
+    if(want<0) want=saved_loop();
+    if(want<0) return 0;
+    char expr[512];
+    snprintf(expr,sizeof(expr),
+        "(function(){try{var g=window._yttv&&window._yttv.Gn;if(!g||typeof g.setLoopVideo!=='function') return JSON.stringify({ok:false,err:'no setLoopVideo'});"
+        "g.setLoopVideo(%s);var now=(typeof g.getLoopVideo==='function')?!!g.getLoopVideo():%s;"
+        "return JSON.stringify({ok:true,repeat:now});}catch(e){return JSON.stringify({ok:false,err:String(e).slice(0,120)});}})()",
+        want?"true":"false", want?"true":"false");
+    char *r=eval_value(fd,expr,3000);
+    if(!r) return -1;
+    int ok = (strstr(r,"\"ok\":false")==NULL);
+    free(r);
+    return ok?0:-1;
+}
+
+static void usage(void){
+    fprintf(stderr,
+        "tvplay - kendali YouTube TV (CDP, tanpa UI)\n\n"
+        "Pemakaian:\n"
+        "  tvplay play [-r] <judul|id|url>  Cari & putar video (-r/--repeat = loop on)\n"
+        "  tvplay ensure                Bangunkan webview (minimize), pulihkan video terakhir, resume, loop\n"
+        "  tvplay status                Status player (vid/t/dur/paused/loop/vis/rs/title), 1 roundtrip\n"
+        "  tvplay pause                 Pause\n"
+        "  tvplay resume                Resume + wake screen + loop tersimpan\n"
+        "  tvplay stop                  Stop\n"
+        "  tvplay vol [get|0-100]       Baca/set volume TV (UPnP)\n"
+        "  tvplay mute [get|0|1|on|off] Baca/set mute TV (UPnP)\n"
+        "  tvplay repeat [get|on|off|toggle]  Baca/set loop video (state disimpan untuk play/ensure)\n"
+        "  tvplay seek <+/-detik|detik> Mundur/maju relatif (+/-) atau lompat ke detik absolut\n"
+        "  tvplay back [detik]          Mundur N detik (default 10)\n"
+        "  tvplay fwd [detik]           Maju N detik (default 10)\n\n"
+        "Env:\n"
+        "  TV_HOST        IP TV (default 192.168.1.6)\n"
+        "  TV_CDP_PORT    Paksa port CDP (menghindari scan)\n"
+        "  TV_DMR_PORT    Port UPnP DMR (default 9197)\n"
+        "  TVPLAY_DEBUG=1 Log CDP mentah\n"
+        "  TVPLAY_REPEAT  overrides 1/0 untuk loop otomatis saat play/ensure\n\n"
+        "Contoh:\n"
+        "  tvplay play -r cuma kamu versi reggae\n"
+        "  tvplay ensure\n"
+        "  tvplay Xt0pDDsdbzw\n"
+        "  tvplay vol 10\n"
+        "  tvplay repeat on\n"
+        "  tvplay seek -12\n"
+        "  tvplay back 12\n");
+}
+
+static int cmd_status(int fd){
+    pstate s;
+    if(read_state(fd,&s)<0){
+        fprintf(stderr,"error: gagal baca status\n"); return 1;
+    }
+    printf("vid=%s t=%.1f dur=%.1f paused=%s loop=%s vis=%s rs=%d title=%s\n",
+        s.vid, s.t, s.dur, (s.paused==1?"true":(s.paused==0?"false":"unknown")),
+        (s.loop==1?"true":(s.loop==0?"false":"unknown")), s.vis, s.rs, s.title);
+    if(strcmp(s.vis,"visible")!=0)
+        fprintf(stderr,"[tvplay] webview %s (app minimize?) -> jalankan 'tvplay ensure'\n", s.vis[0]?s.vis:"unknown");
+    return 0;
+}
+
+static void try_select_profile(int fd){
+    const char *js = "(function(){"
+        "var txt=((document.body&&document.body.innerText)||'').replace(/\\s+/g,' ');"
+        "if(txt.indexOf('Tonton sebagai tamu')<0 && txt.indexOf('Tambahkan akun')<0) return '';"
+        "var els=document.querySelectorAll('*');"
+        "for(var i=0;i<els.length;i++){var e=els[i],t=(e.innerText||'').replace(/\\s+/g,' ').trim();"
+        "if(t.length<4||t.length>70) continue;"
+        "if(/Tambahkan akun|Tonton sebagai tamu/i.test(t)) continue;"
+        "if(t.indexOf('@')<0) continue;"
+        "var r=e.getBoundingClientRect(); if(r.width<60||r.height<20) continue;"
+        "return JSON.stringify({t:t.slice(0,40),x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)});} return '';})()";
+    char *raw = eval_value(fd, js, 8000);
+    if(!raw || !*raw || strcmp(raw,"null")==0 || strcmp(raw,"\"\"")==0){ if(raw) free(raw); return; }
+    /* raw is a JSON string value containing JSON; parse inner */
+    /* eval_value already unescaped one level; sometimes it returns the inner json */
+    char *inner = raw;
+    if(raw[0]=='"') inner = raw; /* shouldn't happen after unescape */
+    const char *px=strstr(inner,"\"x\":"); const char *py=strstr(inner,"\"y\":");
+    if(px && py){
+        int x=atoi(px+4), y=atoi(py+4);
+        if(x>0 && y>0){
+            fprintf(stderr,"[tvplay] pilih profil (auto, layar pemilih muncul)\n");
+            cdp_tap(fd,x,y);
+            sleep_ms(3000);
+        }
+    }
+    free(raw);
+}
+
+static int picker_visible_cdp(int fd){
+    char *v = eval_value(fd, "(function(){var t=((document.body&&document.body.innerText)||''); return (t.indexOf('Tonton sebagai tamu')>=0||t.indexOf('Tambahkan akun')>=0)?'1':'0';})()", 5000);
+    int ok = (v && strcmp(v,"1")==0);
+    if(v) free(v);
+    return ok;
+}
+
+static void wait_and_select_profile(int fd, int timeout_ms){
+    int tries = timeout_ms / 700; if(tries < 1) tries = 1;
+    for(int i=0;i<tries;i++){
+        if(picker_visible_cdp(fd)){
+            try_select_profile(fd);
+            /* tunggu picker hilang */
+            for(int j=0;j<10;j++){ sleep_ms(500); if(!picker_visible_cdp(fd)) return; }
+            return;
+        }
+        sleep_ms(700);
+    }
+}
+
+static int cmd_play(int fd, const char *query){
+    fprintf(stderr,"[tvplay] resolve: %s\n", query);
+    char *id = resolve_query_to_id(query);
+    if(!id){ fprintf(stderr,"error: tidak bisa menemukan videoId untuk query '%s'\n", query); return 2; }
+    fprintf(stderr,"[tvplay] videoId: %s\n", id);
+
+    /* jika cold start menampilkan pemilih profil, pilih dulu agar tidak ada double-picker */
+    if(picker_visible_cdp(fd)){
+        fprintf(stderr,"[tvplay] pemilih profil terdeteksi (cold start), pilih profil dulu\n");
+        try_select_profile(fd);
+        sleep_ms(800);
+    }
+
+    char expr[1024];
+    snprintf(expr,sizeof(expr),
+        "(function(){try{var g=window._yttv&&window._yttv.Gn;"
+        "if(!g||typeof g.loadVideoById!=='function') return JSON.stringify({ok:false,err:'no loadVideoById'});"
+        "g.loadVideoById({videoId:'%s'}); if(g.playVideo) g.playVideo(); return JSON.stringify({ok:true});"
+        "}catch(e){return JSON.stringify({ok:false,err:String(e).slice(0,120)});}})()", id);
+    char *res = eval_value(fd, expr, 4000);
+    if(!res){ fprintf(stderr,"error: gagal memanggil loadVideoById\n"); free(id); return 3; }
+    fprintf(stderr,"[tvplay] call: %s\n", res);
+    if(strstr(res,"\"ok\":false") || strstr(res,"\"ok\": false")){
+        fprintf(stderr,"error: loadVideoById gagal: %s\n", res);
+        free(res); free(id); return 3;
+    }
+    free(res);
+
+    /* cek picker singkat (cold start bisa muncul telat); tidak ada picker = tidak nunggu */
+    if(picker_visible_cdp(fd)) wait_and_select_profile(fd, 1500);
+
+    /* Pastikan UI watch tampil. HANYA jika masih di home: set hash watch.
+       Catatan: hash change bisa memicu pemilih profil pada beberapa kondisi,
+       jadi kita tangani picker lagi kalau muncul. */
+    char *hash = eval_value(fd, "location.hash||''", 3000);
+    int on_watch = (hash && strstr(hash,"watch")!=NULL);
+    if(hash) free(hash);
+    if(!on_watch){
+        char hrefexpr[512];
+        snprintf(hrefexpr,sizeof(hrefexpr), "(function(){try{location.hash='#/watch?v=%s'; return 'set';}catch(e){return String(e);}})()", id);
+        char *r3 = eval_value(fd, hrefexpr, 3000); if(r3) free(r3);
+        for(int i=0;i<4;i++){
+            sleep_ms(300);
+            if(picker_visible_cdp(fd)){
+                fprintf(stderr,"[tvplay] pemilih profil muncul setelah navigasi watch, pilih profil\n");
+                try_select_profile(fd);
+                sleep_ms(800);
+                break;
+            }
+        }
+        char hrefexpr2[512];
+        snprintf(hrefexpr2,sizeof(hrefexpr2), "(function(){try{if(location.hash.indexOf('watch')<0){location.hash='#/watch?v=%s';return 'reset';}return 'ok';}catch(e){return String(e);}})()", id);
+        char *r5 = eval_value(fd, hrefexpr2, 3000); if(r5) free(r5);
+    }
+
+    /* verifikasi adaptif: berhenti begitu yakin sudah main (bukan 5x sleep 2s) */
+    pstate s; memset(&s,0,sizeof(s));
+    const int waits[8]={0,250,400,600,800,1000,1200,1500};
+    double t1=0; int good=0;
+    for(int i=0;i<8;i++){
+        if(waits[i]) sleep_ms(waits[i]);
+        if(read_state(fd,&s)<0) continue;
+        if(getenv("TVPLAY_DEBUG") || i==0)
+            fprintf(stderr,"[tvplay] tick %d vid=%s t=%.1f dur=%.1f paused=%s rs=%d\n", i, s.vid, s.t, s.dur, (s.paused==1?"true":(s.paused==0?"false":"unknown")), s.rs);
+        if(!strcmp(s.vid,id) && s.dur>60.0 && s.paused==0 && (s.t>0.2 || s.rs>=2)){ good=1; break; }
+    }
+    /* konfirmasi posisi maju (window pendek, cukup untuk deteksi freeze) */
+    t1=s.t; sleep_ms(500); read_state(fd,&s);
+    double delta=s.t-t1;
+
+    int loop_rc = apply_loop(fd, OPT_LOOP);
+    if(loop_rc==0 && OPT_LOOP>=0) write_small_file(LOOP_PATH, OPT_LOOP?"1":"0");
+    int loop_now = (loop_rc==0) ? (OPT_LOOP>=0?OPT_LOOP:saved_loop()) : s.loop;
+    write_small_file(LAST_VID_PATH,id);
+
+    int ok = (good && !strcmp(s.vid,id) && s.dur>60.0 && delta>0.3 && s.paused==0);
+    printf("OK=%s vid=%s t=%.1f dur=%.1f paused=%s delta=%.1f loop=%s title=%s\n",
+        ok?"true":"false", s.vid, s.t, s.dur, (s.paused==1?"true":(s.paused==0?"false":"unknown")), delta,
+        (loop_now==1?"true":(loop_now==0?"false":"unknown")), s.title);
+
+    int ret = ok?0:4;
+    if(!ok){
+        if(strcmp(s.vid,id)!=0) fprintf(stderr,"warn: vid mismatch (got %s expected %s)\n", s.vid, id);
+        if(s.dur<=60.0) fprintf(stderr,"warn: dur<=60 (mungkin iklan/preroll)\n");
+        if(delta<=0.3) fprintf(stderr,"warn: posisi tidak maju (delta=%.1f) — cek 'tvplay status' / 'tvplay ensure'\n", delta);
+        if(s.paused!=0) fprintf(stderr,"warn: paused=%d\n", s.paused);
+    }
+    free(id);
+    return ret;
+}
+
+/* ensure: bangunkan webview kalau minimize, pastikan halaman YouTube + video tetap main + loop */
+static int cmd_ensure(int fd){
+    int port = get_port();
+    if(wake_screen(&fd,&port)!=0) return 1;
+    if(ensure_youtube_page(&fd)!=0) return 1;
+    wait_for_player_api(fd, 4000);
+
+    pstate s; memset(&s,0,sizeof(s));
+    if(read_state(fd,&s)<0){ fprintf(stderr,"error: gagal baca status\n"); return 1; }
+
+    int loaded=0;
+    if(!s.vid || s.dur<1.0 || s.rs<=0){
+        char last[64]={0};
+        if(read_small_file(LAST_VID_PATH,last,sizeof(last)) && looks_like_video_id(last)){
+            char expr[768];
+            snprintf(expr,sizeof(expr),
+                "(function(){try{var g=window._yttv&&window._yttv.Gn;if(!g||!g.loadVideoById) return JSON.stringify({ok:false,err:'no player'});"
+                "g.loadVideoById({videoId:'%s'}); return JSON.stringify({ok:true});}catch(e){return JSON.stringify({ok:false,err:String(e).slice(0,120)});}})()", last);
+            char *r=eval_value(fd,expr,4000);
+            if(r){
+                loaded = strstr(r,"\"ok\":false")==NULL || strstr(r,"\"ok\": false")==NULL;
+                if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] restore last vid %s: %s\n", last, r);
+                free(r);
+            }
+            if(loaded){
+                fprintf(stderr,"[tvplay] restore video terakhir: %s\n", last);
+                for(int i=0;i<8;i++){
+                    sleep_ms(200);
+                    read_state(fd,&s);
+                    if(s.paused==0 && s.t>0.2) break;
+                }
+            }
+        }
+    }
+
+    if(s.paused==1 || s.paused<0){
+        char *r=eval_value(fd,"(function(){try{var g=window._yttv&&window._yttv.Gn;if(g&&g.playVideo) g.playVideo(); return 'ok';}catch(e){return String(e);}})()",3000);
+        if(r) free(r);
+    }
+    apply_loop(fd, OPT_LOOP);
+
+    double t1=s.t; sleep_ms(600);
+    read_state(fd,&s);
+    double delta=s.t-t1;
+    printf("OK=%s vis=%s vid=%s t=%.1f dur=%.1f paused=%s loop=%s\n",
+        (delta>0.3?"true":"false"), s.vis, s.vid, s.t, s.dur,
+        (s.paused==1?"true":(s.paused==0?"false":"unknown")),
+        (s.loop==1?"true":(s.loop==0?"false":"unknown")));
+    return (delta>0.3)?0:4;
+}
+
+static int cmd_simple(int fd, const char *js, const char *label){
+    char *res=eval_value(fd, js, 10000);
+    if(!res){ fprintf(stderr,"error: %s gagal\n", label); return 1; }
+    printf("%s\n", res); free(res); return 0;
+}
+
+static int cmd_repeat(int fd, int argc, char **argv, int argi){
+    const char *mode = (argi < argc) ? argv[argi] : "get";
+    pstate s; memset(&s,0,sizeof(s));
+    int st = read_state(fd,&s);
+
+    if(!strcmp(mode,"get") || !strcmp(mode,"status")){
+        if(st<0){ fprintf(stderr,"error: gagal baca status repeat\n"); return 1; }
+        if(s.loop<0){ printf("{\"ok\":false,\"err\":\"no getLoopVideo\"}\n"); return 1; }
+        printf("{\"ok\":true,\"repeat\":%s}\n", s.loop==1?"true":"false");
+        return 0;
+    }
+    int want = -1; /* 1=on,0=off,2=toggle */
+    if(!strcmp(mode,"on")||!strcmp(mode,"1")||!strcmp(mode,"true")) want=1;
+    else if(!strcmp(mode,"off")||!strcmp(mode,"0")||!strcmp(mode,"false")) want=0;
+    else if(!strcmp(mode,"toggle")) want=2;
+    else { fprintf(stderr,"error: repeat harus get|on|off|toggle\n"); return 2; }
+
+    if(want==2) want = (st==0 && s.loop==1) ? 0 : 1;
+    int rc = apply_loop(fd, want);
+    if(rc!=0){ fprintf(stderr,"error: gagal set repeat\n"); return 1; }
+    write_small_file(LOOP_PATH, want?"1":"0");   /* state tersimpan, dipakai play/ensure/resume */
+    if(read_state(fd,&s)!=0) s.loop=want;
+    printf("{\"ok\":true,\"repeat\":%s}\n", s.loop==1?"true":"false");
+    return 0;
+}
+
+static int parse_seek_seconds(const char *s, double *out, int *is_relative){
+    /* returns 1 on ok. accepts: +12, -12, 12, 90, 1:30, 01:02:03, +1:30, -0:12 */
+    if(!s || !*s) return 0;
+    int rel = 0;
+    const char *p = s;
+    if(*p=='+'){ rel = 1; p++; }
+    else if(*p=='-'){ rel = -1; p++; }
+    if(!*p) return 0;
+    /* check mm:ss or hh:mm:ss */
+    if(strchr(p,':')){
+        double parts[3]={0,0,0}; int n=0;
+        const char *q=p;
+        while(*q && n<3){
+            char *end=NULL; double v=strtod(q,&end);
+            if(end==q) return 0;
+            parts[n++]=v;
+            q=end;
+            if(*q==':'){ q++; continue; }
+            break;
+        }
+        if(*q!='\0' || n<2) return 0;
+        double sec=0;
+        if(n==2) sec = parts[0]*60.0 + parts[1];
+        else sec = parts[0]*3600.0 + parts[1]*60.0 + parts[2];
+        if(rel<0) sec = -sec;
+        *out = sec;
+        *is_relative = (rel!=0);
+        return 1;
+    }
+    char *end=NULL; double v=strtod(p,&end);
+    if(!end || *end!='\0') return 0;
+    if(rel<0) v = -v;
+    *out = v;
+    *is_relative = (rel!=0);
+    return 1;
+}
+
+static int cmd_seek(int fd, int argc, char **argv, int argi, int mode){
+    /* mode: 0=seek (arg determines rel/abs), 1=back (force negative relative), 2=fwd (force positive relative) */
+    double delta=0; int is_rel=0;
+    if(mode==1 || mode==2){
+        double n = 10.0;
+        if(argi < argc){
+            if(!parse_seek_seconds(argv[argi], &n, &is_rel)){
+                fprintf(stderr,"error: detik tidak valid: %s\n", argv[argi]); return 2;
+            }
+            if(n<0) n = -n; /* ambil magnitudo */
+        }
+        delta = (mode==1) ? -n : n;
+        is_rel = 1;
+    } else {
+        if(argi >= argc){ fprintf(stderr,"error: butuh argumen detik (contoh: -12, +30, 90, 1:30)\n"); return 2; }
+        if(!parse_seek_seconds(argv[argi], &delta, &is_rel)){
+            fprintf(stderr,"error: detik tidak valid: %s\n", argv[argi]); return 2;
+        }
+        /* plain number without sign => absolute */
+    }
+
+    char expr[768];
+    if(is_rel){
+        snprintf(expr,sizeof(expr),
+            "(function(){try{var g=window._yttv&&window._yttv.Gn;if(!g) return JSON.stringify({ok:false,err:'no player'});"
+            "var cur=(typeof g.getCurrentTime==='function')?g.getCurrentTime():0;"
+            "var dur=(typeof g.getDuration==='function')?g.getDuration():0;"
+            "var target=cur+(%0.3f); if(target<0) target=0; if(dur>0 && target>dur-0.5) target=Math.max(0,dur-0.5);"
+            "if(typeof g.seekTo==='function') g.seekTo(target); else return JSON.stringify({ok:false,err:'no seekTo'});"
+            "return JSON.stringify({ok:true,from:cur,to:target,dur:dur,rel:%0.3f});"
+            "}catch(e){return JSON.stringify({ok:false,err:String(e).slice(0,120)});}})()", delta, delta);
+    } else {
+        snprintf(expr,sizeof(expr),
+            "(function(){try{var g=window._yttv&&window._yttv.Gn;if(!g) return JSON.stringify({ok:false,err:'no player'});"
+            "var cur=(typeof g.getCurrentTime==='function')?g.getCurrentTime():0;"
+            "var dur=(typeof g.getDuration==='function')?g.getDuration():0;"
+            "var target=(%0.3f); if(target<0) target=0; if(dur>0 && target>dur-0.5) target=Math.max(0,dur-0.5);"
+            "if(typeof g.seekTo==='function') g.seekTo(target); else return JSON.stringify({ok:false,err:'no seekTo'});"
+            "return JSON.stringify({ok:true,from:cur,to:target,dur:dur,abs:%0.3f});"
+            "}catch(e){return JSON.stringify({ok:false,err:String(e).slice(0,120)});}})()", delta, delta);
+    }
+
+    char *r=eval_value(fd, expr, 4000);
+    if(!r){ fprintf(stderr,"error: gagal seek\n"); return 1; }
+    printf("%s\n", r);
+    int rc = (strstr(r,"\"ok\":false")||strstr(r,"\"ok\": false")) ? 1 : 0;
+    /* confirm actual position */
+    if(rc==0 && getenv("TVPLAY_DEBUG")){
+        sleep_ms(250);
+        pstate s;
+        if(read_state(fd,&s)==0){
+            fprintf(stderr,"[tvplay] pos now t=%.1f/%.1f paused=%s\n", s.t, s.dur, (s.paused==1?"true":(s.paused==0?"false":"unknown")));
+        }
+    }
+    free(r);
+    return rc;
+}
+
+int main(int argc, char **argv){
+    signal(SIGPIPE, SIG_IGN);
+    const char *envh=getenv("TV_HOST"); if(envh&&*envh) TV_HOST=envh;
+    const char *envp=getenv("TV_CDP_PORT");
+    if(envp&&*envp){ g_port=atoi(envp); write_cache_port(g_port); }
+    const char *envd=getenv("TV_DMR_PORT"); if(envd&&*envd) TV_DMR_PORT=atoi(envd);
+    const char *envl=getenv("TVPLAY_REPEAT");
+    if(envl && *envl) OPT_LOOP = (!strcmp(envl,"1")||!strcmp(envl,"on")||!strcmp(envl,"true")) ? 1 : 0;
+    if(argc>=2 && (!strcmp(argv[1],"-h")||!strcmp(argv[1],"--help"))){ usage(); return 0; }
+
+    /* decide command */
+    const char *cmd="play";
+    int argi=1;
+    if(argc>=2){
+        if(!strcmp(argv[1],"play")||!strcmp(argv[1],"status")||!strcmp(argv[1],"pause")||!strcmp(argv[1],"resume")||
+           !strcmp(argv[1],"stop")||!strcmp(argv[1],"port")||!strcmp(argv[1],"vol")||!strcmp(argv[1],"volume")||
+           !strcmp(argv[1],"mute")||!strcmp(argv[1],"repeat")||!strcmp(argv[1],"loop")||
+           !strcmp(argv[1],"seek")||!strcmp(argv[1],"back")||!strcmp(argv[1],"rewind")||
+           !strcmp(argv[1],"fwd")||!strcmp(argv[1],"forward")||!strcmp(argv[1],"ff")||
+           !strcmp(argv[1],"ensure")||!strcmp(argv[1],"wake")){
+            cmd=argv[1]; argi=2;
+            if(!strcmp(cmd,"wake")) cmd="ensure";
+        } else {
+            /* treat all args as query */
+            cmd="play"; argi=1;
+        }
+    } else {
+        usage(); return 1;
+    }
+
+    if(!strcmp(cmd,"port")){
+        int p=get_port();
+        if(p<=0){ fprintf(stderr,"error: port tidak ditemukan\n"); return 1; }
+        printf("%d\n",p); return 0;
+    }
+
+    /* volume/mute lewat UPnP (tidak perlu CDP/YouTube) */
+    if(!strcmp(cmd,"vol")||!strcmp(cmd,"volume")) return cmd_vol(argc, argv, argi);
+    if(!strcmp(cmd,"mute")) return cmd_mute(argc, argv, argi);
+
+    /* flag play: -r/--repeat/--loop */
+    if(!strcmp(cmd,"play")){
+        int w=argi;
+        for(int i=argi;i<argc;i++){
+            if(!strcmp(argv[i],"-r")||!strcmp(argv[i],"--repeat")||!strcmp(argv[i],"--loop")){
+                OPT_LOOP=1;
+            } else {
+                argv[w++]=argv[i];
+            }
+        }
+        argc=w;
+    }
+
+    int auto_launch = (!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"resume"));
+    int fd=connect_cdp(auto_launch);
+    if(fd<0) return 1;
+    int port = get_port();
+
+    /* minimize = webview hidden: bangunkan dulu untuk perintah yang butuh playback */
+    if(!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"resume")){
+        if(wake_screen(&fd,&port)!=0){
+            fprintf(stderr,"error: gagal membangunkan webview (minimize?)\n");
+            close(fd); return 1;
+        }
+    }
+
+    /* play/ensure: pastikan modul YouTube aktif (bisa klik kartu TizenTube) */
+    if(!strcmp(cmd,"play")||!strcmp(cmd,"ensure")){
+        if(ensure_youtube_page(&fd)!=0){
+            fprintf(stderr,"error: gagal memastikan halaman YouTube aktif\n");
+            close(fd); return 1;
+        }
+    }
+
+    int rc=0;
+    if(!strcmp(cmd,"status")){
+        rc=cmd_status(fd);
+    } else if(!strcmp(cmd,"ensure")){
+        rc=cmd_ensure(fd);
+    } else if(!strcmp(cmd,"pause")){
+        rc=cmd_simple(fd,"(function(){var g=window._yttv&&window._yttv.Gn; if(g&&g.pauseVideo){g.pauseVideo();return 'paused';} return 'no';})()","pause");
+    } else if(!strcmp(cmd,"resume")){
+        rc=cmd_simple(fd,"(function(){var g=window._yttv&&window._yttv.Gn; if(g&&g.playVideo){g.playVideo();return 'playing';} return 'no';})()","resume");
+        if(rc==0) apply_loop(fd, OPT_LOOP);
+    } else if(!strcmp(cmd,"stop")){
+        rc=cmd_simple(fd,"(function(){var g=window._yttv&&window._yttv.Gn; if(g&&g.stopVideo){g.stopVideo();return 'stopped';} return 'no';})()","stop");
+    } else if(!strcmp(cmd,"repeat")||!strcmp(cmd,"loop")){
+        rc=cmd_repeat(fd, argc, argv, argi);
+    } else if(!strcmp(cmd,"seek")){
+        rc=cmd_seek(fd, argc, argv, argi, 0);
+    } else if(!strcmp(cmd,"back")||!strcmp(cmd,"rewind")){
+        rc=cmd_seek(fd, argc, argv, argi, 1);
+    } else if(!strcmp(cmd,"fwd")||!strcmp(cmd,"forward")||!strcmp(cmd,"ff")){
+        rc=cmd_seek(fd, argc, argv, argi, 2);
+    } else if(!strcmp(cmd,"play")){
+        if(argi>=argc){ fprintf(stderr,"error: butuh judul/id/url\n"); usage(); close(fd); return 1; }
+        /* join remaining args as query */
+        char query[1024]; query[0]=0;
+        for(int i=argi;i<argc;i++){
+            if(i>argi) strncat(query," ",sizeof(query)-strlen(query)-1);
+            strncat(query,argv[i],sizeof(query)-strlen(query)-1);
+        }
+        rc=cmd_play(fd, query);
+    } else {
+        usage(); rc=1;
+    }
+    close(fd);
+    return rc;
+}
