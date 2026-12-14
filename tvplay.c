@@ -1734,7 +1734,24 @@ static int cmd_watch(int *fdp, int *portp, int interval_s){
                         stalled=0; skip_prev=1; repairs++;
                     }
                 } else stalled=0;
-            } else stalled=0;
+            } else {
+                stalled=0;
+                /* pause dari user: rs tetap 4 (data siap). paused + rs<3 = macet buffering
+                   (sering terjadi setelah restart/load) -> aman di-resume. */
+                if(st.paused==1 && st.dur>1.0){
+                    if(st.rs>=0 && st.rs<3){
+                        fprintf(stderr,"[watch] paused saat buffering (rs=%d) -> resume\n", st.rs);
+                        char *rr=eval_value(fd,"(function(){try{var g=window._yttv&&window._yttv.Gn;if(g&&g.playVideo)g.playVideo();return 'ok';}catch(e){return String(e);}})()",3000);
+                        if(rr) free(rr);
+                        if(try_confirm_play(fd)) sleep_ms(300);
+                        skip_prev=1; repairs++;
+                    } else if(saved_loop()==1 && st.t>=st.dur-1.0){
+                        fprintf(stderr,"[watch] video habis tapi tidak loop -> mulai ulang\n");
+                        load_at(fd,lastid,0.0);
+                        skip_prev=1; repairs++;
+                    }
+                }
+            }
 
             if(saved_loop()==1 && st.loop!=1){
                 if(apply_loop(fd,1)==0) fprintf(stderr,"[watch] loop dipasang ulang\n");
