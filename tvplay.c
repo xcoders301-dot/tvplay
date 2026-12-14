@@ -752,6 +752,24 @@ static int read_state(int fd, pstate *s){
     return 0;
 }
 
+/* Apakah gambar video benar-benar tersaji ke layar?
+   Saat layer video Tizen tidak terpasang (gejala: layar hitam, audio jalan)
+   Chrome hanya menyajikan ~0-6 frame video per detik, sementara saat normal
+   ~24-60 fps. Ini sinyal yang bisa dipercaya, bukan sekadar fps diagnostik. */
+static int plane_visible(int fd, double *pos){
+    pstate a,b; memset(&a,0,sizeof(a)); memset(&b,0,sizeof(b));
+    if(read_state(fd,&a)<0) return -1;
+    sleep_ms(800);
+    if(read_state(fd,&b)<0) return -1;
+    if(pos) *pos=b.t;
+    if(a.frames<0 || b.frames<0) return -1;
+    if(b.t-a.t < 0.2) return -1;              /* tidak sedang memutar */
+    double rate=(double)(b.frames-a.frames)/(b.t-a.t);
+    if(rate>=20.0) return 1;                  /* gambar tampil */
+    if(rate<8.0)  return 0;                   /* gambar tidak tampil */
+    return -2;                                /* meragukan */
+}
+
 /* halaman player sebenarnya (bukan beranda/preview): hash berisi "watch" */
 static int on_watch(const pstate *s){ return s && strstr(s->hash,"watch")!=NULL; }
 
@@ -1333,6 +1351,31 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         }
     }
 
+    /* Layar hitam + audio jalan: layer video tidak terpasang (terjadi setelah
+       halaman di-reload ke route watch, termasuk cold start). Perbaikan murahnya
+       bukan relaunch app: panggil loadVideoById sekali lagi di posisi yang sama;
+       pipeline video dibuat ulang dan gambar langsung tampil. */
+    if(good){
+        double ppos=s.t;
+        int plane=plane_visible(fd,&ppos);
+        for(int i=0;i<2 && (plane==0 || plane==-2);i++){
+            double p0=(ppos>1.0)?ppos:0.0;
+            fprintf(stderr,"[tvplay] gambar belum tampil (plane=%d) -> muat ulang video di %.1f s\n", plane, p0);
+            if(load_at(fd,id,p0)!=0) break;
+            double tb=s.t;
+            for(int k=0;k<6;k++){
+                sleep_ms(400);
+                if(read_state(fd,&s)<0) continue;
+                if(s.t-tb>0.15) break;
+            }
+            delta=s.t-tb;
+            good=(s.paused==0 && !strcmp(s.vid,id) && s.dur>60.0);
+            plane=plane_visible(fd,&ppos);
+        }
+        if(plane==0)
+            fprintf(stderr,"[tvplay] peringatan: gambar masih belum tampil setelah muat ulang\n");
+    }
+
     int loop_rc = apply_loop(fd, OPT_LOOP);
     if(loop_rc==0 && OPT_LOOP>=0) write_small_file(LOOP_PATH, OPT_LOOP?"1":"0");
     int loop_now = (loop_rc==0) ? (OPT_LOOP>=0?OPT_LOOP:saved_loop()) : s.loop;
@@ -1574,20 +1617,22 @@ static int cmd_ensure(int *fdp){
     read_state(fd,&s);
     double delta=s.t-t1;
 
-    if(delta>0.15 && !getenv("TVPLAY_NOFRONT") && s.vid[0] && on_watch(&s) && s.wt==0){
-        long f1=s.frames; double f_t=s.t;
-        sleep_ms(900);
-        pstate s2; memset(&s2,0,sizeof(s2));
-        double dt2=0, rate2=-1;
-        if(read_state(fd,&s2)==0){
-            dt2=s2.t-f_t;
-            if(f1>=0 && s2.frames>=0 && dt2>0.3) rate2=(double)(s2.frames-f1)/dt2;
-        }
-        if(rate2>=0 && rate2<10.0){
-            fprintf(stderr,"[tvplay] t maju tapi laju frame rendah (%.1f fps, %ld->%ld) -> restart ke depan\n", rate2, f1, s2.frames);
-            if(recover_foreground(&fd,&port,s2.vid,s2.t)==0){
-                double tb=s2.t; sleep_ms(500); read_state(fd,&s); delta=s.t-tb;
+    /* layar hitam + audio: muat ulang video di posisi yang sama, jangan relaunch */
+    if(delta>0.15 && s.vid[0]){
+        double ppos=s.t;
+        int plane=plane_visible(fd,&ppos);
+        for(int i=0;i<2 && (plane==0 || plane==-2);i++){
+            double p0=(ppos>1.0)?ppos:0.0;
+            fprintf(stderr,"[tvplay] gambar belum tampil (plane=%d) -> muat ulang video di %.1f s\n", plane, p0);
+            if(load_at(fd,s.vid,p0)!=0) break;
+            double tb=s.t;
+            for(int k=0;k<6;k++){
+                sleep_ms(400);
+                if(read_state(fd,&s)<0) continue;
+                if(s.t-tb>0.15) break;
             }
+            delta=s.t-tb;
+            plane=plane_visible(fd,&ppos);
         }
     }
 
