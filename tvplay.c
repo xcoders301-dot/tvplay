@@ -1085,17 +1085,24 @@ static int cmd_play(int fd, const char *query){
     /* verifikasi adaptif: berhenti begitu yakin sudah main (bukan 5x sleep 2s) */
     pstate s; memset(&s,0,sizeof(s));
     const int waits[8]={0,180,300,450,650,850,1100,1400};
-    double t1=0; int good=0;
+    double t1=0, prev_t=-1; int good=0; double delta=0;
     for(int i=0;i<8;i++){
         if(waits[i]) sleep_ms(waits[i]);
         if(read_state(fd,&s)<0) continue;
         if(getenv("TVPLAY_DEBUG") || i==0)
             fprintf(stderr,"[tvplay] tick %d vid=%s t=%.1f dur=%.1f paused=%s rs=%d\n", i, s.vid, s.t, s.dur, (s.paused==1?"true":(s.paused==0?"false":"unknown")), s.rs);
-        if(!strcmp(s.vid,id) && s.dur>60.0 && s.paused==0 && (s.t>0.2 || s.rs>=2)){ good=1; break; }
+        if(!strcmp(s.vid,id) && s.dur>60.0 && s.paused==0 && (s.t>0.2 || s.rs>=2)){
+            if(prev_t>=0 && s.t-prev_t>0.15){ delta=s.t-prev_t; good=1; break; }  /* sudah terbukti maju */
+            prev_t=s.t; good=1;   /* kandidat: butuh 1 sampel lagi */
+        }
     }
-    /* konfirmasi posisi maju (window pendek, cukup untuk deteksi freeze) */
-    t1=s.t; sleep_ms(400); read_state(fd,&s);
-    double delta=s.t-t1;
+    /* kalau belum terbukti maju dari 2 sampel berurutan, konfirmasi singkat */
+    if(!(good && delta>0.15)){
+        good=0;
+        t1=s.t; sleep_ms(400); read_state(fd,&s);
+        delta=s.t-t1;
+        if(delta>0.2 && s.paused==0 && !strcmp(s.vid,id) && s.dur>60.0) good=1;
+    }
 
     int loop_rc = apply_loop(fd, OPT_LOOP);
     if(loop_rc==0 && OPT_LOOP>=0) write_small_file(LOOP_PATH, OPT_LOOP?"1":"0");
@@ -1159,7 +1166,7 @@ static int cmd_ensure(int fd){
     }
     apply_loop(fd, OPT_LOOP);
 
-    double t1=s.t; sleep_ms(600);
+    double t1=s.t; sleep_ms(400);
     read_state(fd,&s);
     double delta=s.t-t1;
     printf("OK=%s vis=%s vid=%s t=%.1f dur=%.1f paused=%s loop=%s\n",
