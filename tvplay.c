@@ -2214,12 +2214,18 @@ static int open_watch_search(int fd, const char *id, const char *query){
     char *urlid=extract_video_id_from_url(query);
     if(urlid){ free(urlid); return -1; }
 
+    /* Setelah BACK dari watch, layar kadang masih sesaat di route watch
+       (transisi). Beri waktu, jangan langsung menyerah -> reload. */
     pstate s; memset(&s,0,sizeof(s));
-    if(read_state(fd,&s)!=0){
-        if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] pencarian: read_state gagal\n");
-        return -1;
+    int ready=0;
+    for(int i=0;i<8;i++){
+        memset(&s,0,sizeof(s));
+        if(read_state(fd,&s)==0 && !watch_visible(&s)){ ready=1; break; }
+        if(i && getenv("TVPLAY_DEBUG"))
+            fprintf(stderr,"[tvplay] pencarian: tunggu keluar watch (hash=%s wt=%d)\n", s.hash, s.wt);
+        sleep_ms(200);
     }
-    if(watch_visible(&s)){
+    if(!ready){
         if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] pencarian: masih di watch (hash=%s wt=%d)\n", s.hash, s.wt);
         return -1;
     }
@@ -2274,15 +2280,27 @@ static int open_watch_search(int fd, const char *id, const char *query){
    lalu kartu/pencarian membuka watch utuh. */
 static int open_watch(int fd, const char *id, double pos, int quick){
     (void)id; (void)quick;
+    pstate s; memset(&s,0,sizeof(s));
+    read_state(fd,&s);
     static const char expr[] =
         "(function(){try{history.replaceState(null,'','#/');location.reload();return 'reload';}"
         "catch(e){return String(e);}})()";
     g_last_open_reload=0;
+    if(getenv("TVPLAY_DEBUG")){
+        pstate d; memset(&d,0,sizeof(d));
+        if(read_state(fd,&d)==0) fprintf(stderr,"[tvplay] open_watch mulai: hash=%s wt=%d vid=%s\n", d.hash, d.wt, d.vid);
+    }
     /* Cek kartu di beranda singkat saja: kalau tidak ada, jalur pencarian jauh
        lebih cepat daripada menunggu feed beranda (cold start). */
-    if(open_watch_native(fd,id,pos,1)==0){
+    int on_search = strstr(s.hash,"#/search")!=NULL;
+    if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] open_watch: hash awal=%s\n", s.hash);
+    if(!on_search && open_watch_native(fd,id,pos,1)==0){
         fprintf(stderr,"[tvplay] halaman watch dibuka via kartu video target (tanpa reload, tanpa splash)\n");
         return 0;
+    }
+    if(getenv("TVPLAY_DEBUG")){
+        pstate d; memset(&d,0,sizeof(d));
+        if(read_state(fd,&d)==0) fprintf(stderr,"[tvplay] setelah kartu beranda: hash=%s wt=%d\n", d.hash, d.wt);
     }
     /* jalur kedua: halaman pencarian (tetap tanpa reload -> tanpa splash/black).
        Kadang kotak telusur belum siap tepat setelah kembali dari watch; beri
