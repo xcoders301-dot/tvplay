@@ -580,11 +580,47 @@ static void url_encode(const char *in, char *out, size_t outsz){
     out[j]=0;
 }
 
+#define SEARCH_CACHE_PATH "/root/tv/data/search_cache"
+static int cache_lookup_query(const char *q, char *out, size_t outsz){
+    FILE *f=fopen(SEARCH_CACHE_PATH,"r"); if(!f) return 0;
+    char line[1400]; int ok=0; long now=(long)time(NULL);
+    while(fgets(line,sizeof(line),f)){
+        char *t1=strchr(line,'\t'); if(!t1) continue;
+        *t1=0;
+        char *t2=strchr(t1+1,'\t'); if(!t2) continue;
+        *t2=0;
+        char *id=t2+1;
+        char *e=id+strlen(id); while(e>id && (e[-1]=='\n'||e[-1]=='\r')) *--e=0;
+        if(strcmp(line,q)!=0) continue;
+        long ts=atol(t1+1);
+        if(ts>0 && (now-ts) < 30L*24*3600 && looks_like_video_id(id)){
+            strncpy(out,id,outsz-1); out[outsz-1]=0; ok=1;
+        }
+        break;
+    }
+    fclose(f); return ok;
+}
+static void cache_store_query(const char *q, const char *id){
+    if(!looks_like_video_id(id)) return;
+    FILE *f=fopen(SEARCH_CACHE_PATH,"a"); if(!f) return;
+    fprintf(f,"%s\t%ld\t%s\n", q, (long)time(NULL), id);
+    fclose(f);
+}
+
 static char *resolve_query_to_id(const char *query){
     /* jika sudah id atau url, langsung */
     if(looks_like_video_id(query)) return strdup(query);
     char *from_url = extract_video_id_from_url(query);
     if(from_url) return from_url;
+
+    /* hasil pencarian yang sama pernah dipakai (<30 hari) -> tanpa jaringan */
+    {
+        char cached[16];
+        if(cache_lookup_query(query, cached, sizeof(cached))){
+            if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] cache hit: %s\n", cached);
+            return strdup(cached);
+        }
+    }
 
     /* satu proses curl + parsing di C (tanpa pipe grep/sed/head) */
     char enc[1024]; url_encode(query, enc, sizeof(enc));
@@ -601,6 +637,7 @@ static char *resolve_query_to_id(const char *query){
         while(p[i] && p[i]!='"' && i<11){ id[i]=p[i]; i++; }
         id[i]=0;
         if(looks_like_video_id(id)){
+            cache_store_query(query, id);
             char *r=strdup(id); free(out); return r;
         }
     }
@@ -1047,7 +1084,7 @@ static int cmd_play(int fd, const char *query){
 
     /* verifikasi adaptif: berhenti begitu yakin sudah main (bukan 5x sleep 2s) */
     pstate s; memset(&s,0,sizeof(s));
-    const int waits[8]={0,250,400,600,800,1000,1200,1500};
+    const int waits[8]={0,180,300,450,650,850,1100,1400};
     double t1=0; int good=0;
     for(int i=0;i<8;i++){
         if(waits[i]) sleep_ms(waits[i]);
@@ -1057,7 +1094,7 @@ static int cmd_play(int fd, const char *query){
         if(!strcmp(s.vid,id) && s.dur>60.0 && s.paused==0 && (s.t>0.2 || s.rs>=2)){ good=1; break; }
     }
     /* konfirmasi posisi maju (window pendek, cukup untuk deteksi freeze) */
-    t1=s.t; sleep_ms(500); read_state(fd,&s);
+    t1=s.t; sleep_ms(400); read_state(fd,&s);
     double delta=s.t-t1;
 
     int loop_rc = apply_loop(fd, OPT_LOOP);
@@ -1065,7 +1102,7 @@ static int cmd_play(int fd, const char *query){
     int loop_now = (loop_rc==0) ? (OPT_LOOP>=0?OPT_LOOP:saved_loop()) : s.loop;
     write_small_file(LAST_VID_PATH,id);
 
-    int ok = (good && !strcmp(s.vid,id) && s.dur>60.0 && delta>0.3 && s.paused==0);
+    int ok = (good && !strcmp(s.vid,id) && s.dur>60.0 && delta>0.2 && s.paused==0);
     printf("OK=%s vid=%s t=%.1f dur=%.1f paused=%s delta=%.1f loop=%s title=%s\n",
         ok?"true":"false", s.vid, s.t, s.dur, (s.paused==1?"true":(s.paused==0?"false":"unknown")), delta,
         (loop_now==1?"true":(loop_now==0?"false":"unknown")), s.title);
