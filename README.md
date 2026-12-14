@@ -121,4 +121,4 @@ paused=false loop=true`.
 
 ## Riwayat
 
-Lihat [`CHANGELOG.md`](CHANGELOG.md). Rilis saat ini: **v1.0.5** (fitur pemilih hasil dihapus; kembali ke hasil teratas).
+Lihat [`CHANGELOG.md`](CHANGELOG.md). Rilis saat ini: **v1.0.6** (mode senyap `-q`/`--quiet`/`TVPLAY_QUIET=1` untuk menonaktifkan log `[tvplay]`).

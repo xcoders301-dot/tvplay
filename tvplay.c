@@ -37,7 +37,9 @@ static void die2(const char *a,const char *b){ fprintf(stderr,"error: %s: %s\n",
 
 static double now_ms(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return (double)ts.tv_sec*1000.0 + (double)ts.tv_nsec/1e6; }
 static double t_mark=0;
-#define TMARK(msg) do{ if(getenv("TVPLAY_DEBUG")){ double _n=now_ms(); fprintf(stderr,"[tvplay] %-18s %7.1f ms\n", msg, t_mark>0?_n-t_mark:0.0); t_mark=_n; } }while(0)
+static int g_quiet=0;
+#define TLOGF(...) do{ if(!g_quiet) fprintf(stderr, __VA_ARGS__); }while(0)
+#define TMARK(msg) do{ if(getenv("TVPLAY_DEBUG")&&!g_quiet){ double _n=now_ms(); TLOGF("[tvplay] %-18s %7.1f ms\n", msg, t_mark>0?_n-t_mark:0.0); t_mark=_n; } }while(0)
 
 static int connect_tcp(const char *host, int port, int timeout_ms){
     struct sockaddr_in sa; memset(&sa,0,sizeof(sa));
@@ -503,8 +505,8 @@ static char *cdp_call(int fd, const char *method, const char *params_json, int t
     char msg[65536];
     int id=++g_id;
     snprintf(msg,sizeof(msg),"{\"id\":%d,\"method\":\"%s\",\"params\":%s}", id, method, params_json?params_json:"{}");
-    if(getenv("TVPLAY_TRACE")) fprintf(stderr,"[debug] send id=%d method=%s\n", id, method);
-    if(ws_send_text(fd,msg)<0){ if(getenv("TVPLAY_TRACE")) fprintf(stderr,"[debug] send fail\n"); return NULL; }
+    if(getenv("TVPLAY_TRACE")) TLOGF("[debug] send id=%d method=%s\n", id, method);
+    if(ws_send_text(fd,msg)<0){ if(getenv("TVPLAY_TRACE")) TLOGF("[debug] send fail\n"); return NULL; }
     /* deadline absolut: event noise tidak boleh memperpanjang total tunggu */
     double deadline=now_ms()+(double)timeout_ms;
     int skipped=0;
@@ -514,18 +516,18 @@ static char *cdp_call(int fd, const char *method, const char *params_json, int t
         int wait=(rem>5000)?5000:(int)rem;
         if(wait<50) wait=50;
         char *r=ws_recv_text(fd,wait);
-        if(!r){ if(getenv("TVPLAY_TRACE")) fprintf(stderr,"[debug] recv null (id=%d)\n", id); return NULL; }
+        if(!r){ if(getenv("TVPLAY_TRACE")) TLOGF("[debug] recv null (id=%d)\n", id); return NULL; }
         if(cdp_response_matches(r,id)) {
-            if(getenv("TVPLAY_TRACE")) fprintf(stderr,"[debug] match id=%d\n", id);
+            if(getenv("TVPLAY_TRACE")) TLOGF("[debug] match id=%d\n", id);
             return r;
         }
         free(r);
         if(++skipped>512){ /* banjir event: jangan biarkan satu panggilan menggantung */
-            if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[debug] too many events for id=%d\n", id);
+            if(getenv("TVPLAY_DEBUG")) TLOGF("[debug] too many events for id=%d\n", id);
             return NULL;
         }
     }
-    if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[debug] no match for id=%d\n", id);
+    if(getenv("TVPLAY_DEBUG")) TLOGF("[debug] no match for id=%d\n", id);
     return NULL;
 }
 
@@ -678,16 +680,16 @@ static char *json_unescape_value_string(const char *json){
 
 static char *eval_value(int fd, const char *expr, int timeout_ms){
     char *r = cdp_eval(fd, expr, timeout_ms);
-    if(getenv("TVPLAY_TRACE")) fprintf(stderr,"[debug] raw=%s\n", r?r:"(null)");
+    if(getenv("TVPLAY_TRACE")) TLOGF("[debug] raw=%s\n", r?r:"(null)");
     if(!r) return NULL;
     /* check exception: fail-closed (jangan kembalikan JSON mentah sebagai hasil) */
     if(strstr(r,"\"exceptionDetails\"")){
-        if(getenv("TVPLAY_TRACE")) fprintf(stderr,"[debug] exception, returning NULL\n");
+        if(getenv("TVPLAY_TRACE")) TLOGF("[debug] exception, returning NULL\n");
         free(r);
         return NULL;
     }
     char *v=json_unescape_value_string(r);
-    if(getenv("TVPLAY_TRACE")) fprintf(stderr,"[debug] val=%s\n", v?v:"(null)");
+    if(getenv("TVPLAY_TRACE")) TLOGF("[debug] val=%s\n", v?v:"(null)");
     free(r);
     return v; /* may be NULL */
 }
@@ -811,7 +813,7 @@ static char *resolve_query_to_id(const char *query){
     {
         char cached[16];
         if(cache_lookup_query(query, cached, sizeof(cached))){
-            if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] cache hit: %s\n", cached);
+            if(getenv("TVPLAY_DEBUG")) TLOGF("[tvplay] cache hit: %s\n", cached);
             snprintf(g_cache_used_for,sizeof(g_cache_used_for),"%s",query);
             return strdup(cached);
         }
@@ -1140,12 +1142,12 @@ static char *read_token(void){
 
 static int launch_tizenbrew(void){
     char *tok = read_token();
-    if(!tok){ fprintf(stderr,"[tvplay] token REST tidak terbaca (%s)\n", TOKEN_PATH); return -1; }
+    if(!tok){ TLOGF("[tvplay] token REST tidak terbaca (%s)\n", TOKEN_PATH); return -1; }
     char auth[1200]; snprintf(auth,sizeof(auth),"Bearer %s", tok); free(tok);
     char path[256]; snprintf(path,sizeof(path),"/api/v2/applications/%s", APP_ID);
     int r = http_post(TV_HOST, 8001, path, auth);
-    if(r==0){ fprintf(stderr,"[tvplay] luncurkan TizenBrew (REST)\n"); return 0; }
-    fprintf(stderr,"[tvplay] gagal luncurkan TizenBrew (http %d)\n", r);
+    if(r==0){ TLOGF("[tvplay] luncurkan TizenBrew (REST)\n"); return 0; }
+    TLOGF("[tvplay] gagal luncurkan TizenBrew (http %d)\n", r);
     return -1;
 }
 
@@ -1273,12 +1275,12 @@ static int click_module_card(int fd, const char *name){
     const char *px=strstr(card,"\"x\":"); const char *py=strstr(card,"\"y\":");
     int x=px?atoi(px+4):0, y=py?atoi(py+4):0;
     if(x>0 && y>0){
-        fprintf(stderr,"[tvplay] klik kartu %s (%d,%d)\n", name, x, y);
+        TLOGF("[tvplay] klik kartu %s (%d,%d)\n", name, x, y);
         cdp_tap(fd,x,y);
         free(card);
         return 1;
     }
-    fprintf(stderr,"[tvplay] kartu %s ada tapi koordinat invalid: %s\n", name, card);
+    TLOGF("[tvplay] kartu %s ada tapi koordinat invalid: %s\n", name, card);
     free(card);
     return -1;
 }
@@ -1298,19 +1300,19 @@ static int ensure_youtube_page(int *fd_inout){
         if(href) free(href);
         int r=click_module_card(fd,"TizenTube");
         if(r==1){ clicked=1; break; }
-        if(i==0) fprintf(stderr,"[tvplay] kartu TizenTube belum ada, tunggu render...\n");
+        if(i==0) TLOGF("[tvplay] kartu TizenTube belum ada, tunggu render...\n");
         sleep_ms(300);
     }
-    if(!clicked) fprintf(stderr,"[tvplay] kartu TizenTube tidak ditemukan setelah 15s\n");
+    if(!clicked) TLOGF("[tvplay] kartu TizenTube tidak ditemukan setelah 15s\n");
 
     /* tunggu target youtube muncul di port yang sama */
     int port = read_cache_port();
     if(port<=0) port = get_port();
-    fprintf(stderr,"[tvplay] menunggu modul YouTube aktif...\n");
+    TLOGF("[tvplay] menunggu modul YouTube aktif...\n");
     for(int i=0;i<120;i++){
         sleep_ms(250);
         if(port>0 && ws_has_youtube(port)){
-            fprintf(stderr,"[tvplay] modul YouTube aktif\n");
+            TLOGF("[tvplay] modul YouTube aktif\n");
             /* fd lama tidak boleh dipakai caller lagi (target page berganti) */
             close(fd); *fd_inout=-1;
             char *ws = find_ws_url(port);
@@ -1323,7 +1325,7 @@ static int ensure_youtube_page(int *fd_inout){
         }
         int p2=get_port(); if(p2>0) port=p2;
     }
-    fprintf(stderr,"[tvplay] timeout menunggu modul YouTube\n");
+    TLOGF("[tvplay] timeout menunggu modul YouTube\n");
     return -1;
 }
 
@@ -1360,16 +1362,16 @@ static int connect_cdp(int auto_launch){
             fprintf(stderr,"error: port CDP tidak ditemukan (TizenBrew/YouTube belum jalan?)\n");
             return -1;
         }
-        fprintf(stderr,"[tvplay] port CDP tidak ditemukan, mencoba nyalakan TizenBrew...\n");
+        TLOGF("[tvplay] port CDP tidak ditemukan, mencoba nyalakan TizenBrew...\n");
         if(launch_tizenbrew()!=0){
             fprintf(stderr,"error: gagal menyalakan TizenBrew\n");
             return -1;
         }
-        fprintf(stderr,"[tvplay] menunggu CDP muncul...\n");
+        TLOGF("[tvplay] menunggu CDP muncul...\n");
         port = wait_for_port(45);
         if(port<=0){ fprintf(stderr,"error: CDP tidak muncul setelah launch TizenBrew\n"); return -1; }
         g_port=port;
-        fprintf(stderr,"[tvplay] CDP port %d siap\n", port);
+        TLOGF("[tvplay] CDP port %d siap\n", port);
     }
     char *ws=find_ws_url(port);
     TMARK("find_ws_url");
@@ -1379,7 +1381,7 @@ static int connect_cdp(int auto_launch){
     }
     if(!ws && auto_launch){
         /* app mungkin sedang boot: poll cepat, bukan sleep 2s tetap */
-        fprintf(stderr,"[tvplay] target page belum ada, menunggu...\n");
+        TLOGF("[tvplay] target page belum ada, menunggu...\n");
         for(int i=0;i<60 && !ws;i++){
             sleep_ms(250);
             int p=get_port(); if(p>0) ws=find_ws_url(p);
@@ -1428,18 +1430,18 @@ static int wake_screen(int *fdp, int *portp){
        (selalu false walau app di layar), jadi hanya dipakai sebagai info debug */
     if(st==1){
         if(getenv("TVPLAY_DEBUG") && app_visible_rest()==0)
-            fprintf(stderr,"[tvplay] (info) REST visible=false, visibilityState=visible\n");
+            TLOGF("[tvplay] (info) REST visible=false, visibilityState=visible\n");
         return 0;
     }
-    fprintf(stderr,"[tvplay] webview hidden (minimize) -> launch TizenBrew\n");
+    TLOGF("[tvplay] webview hidden (minimize) -> launch TizenBrew\n");
     if(launch_tizenbrew()!=0) return -1;
     for(int i=0;i<50;i++){
         sleep_ms(160);
         st=page_visible_try(*fdp);
-        if(st==1){ fprintf(stderr,"[tvplay] visible lagi (%d ms)\n", (i+1)*160); return 0; }
+        if(st==1){ TLOGF("[tvplay] visible lagi (%d ms)\n", (i+1)*160); return 0; }
         if(st<0 && (i%5)==4){ if(reconnect_cdp(fdp,portp)!=0 && portp) *portp=0; }
     }
-    fprintf(stderr,"[tvplay] gagal membuat webview visible\n");
+    TLOGF("[tvplay] gagal membuat webview visible\n");
     return -1;
 }
 
@@ -1469,6 +1471,7 @@ static void usage(void){
         "  tvplay front                 Paksa tampil ke depan (kill+launch, restore posisi) jika layar di beranda\n"
         "  tvplay watch [detik]         Pengawal: pulihkan otomatis kalau halaman reset/beranda, audio-only, loop hilang (default 5s)\n"
         "  tvplay watch stop            Hentikan pengawal\n"
+        "  (-q / --quiet bisa dipakai di perintah mana pun untuk output senyap)\n"
         "  tvplay status                Status player (vid/t/dur/paused/loop/vis/rs/title), 1 roundtrip\n"
         "  tvplay next                  Video berikutnya (repeat off sementara, lalu on lagi)\n"
         "  tvplay prev                  Video sebelumnya (repeat off sementara, lalu on lagi)\n"
@@ -1486,6 +1489,7 @@ static void usage(void){
         "  TV_CDP_PORT    Paksa port CDP (menghindari scan)\n"
         "  TV_DMR_PORT    Port UPnP DMR (default 9197)\n"
         "  TVPLAY_DEBUG=1 Log CDP mentah\n"
+        "  TVPLAY_QUIET=1 Bisukan log [tvplay] ke stderr (atau flag -q/--quiet)\n"
         "  TVPLAY_REPEAT  overrides 1/0 untuk loop otomatis saat play/ensure\n\n"
         "Contoh:\n"
         "  tvplay play -r cuma kamu versi reggae\n"
@@ -1504,7 +1508,7 @@ static int cmd_status(int fd){
         s.hash[0]?s.hash:"?", (s.wt==1?"1":(s.wt==0?"0":"?")),
         (s.muted==1?"true":(s.muted==0?"false":"?")), s.title);
     if(strcmp(s.vis,"visible")!=0)
-        fprintf(stderr,"[tvplay] webview %s (app minimize?) -> jalankan 'tvplay ensure'\n", s.vis[0]?s.vis:"unknown");
+        TLOGF("[tvplay] webview %s (app minimize?) -> jalankan 'tvplay ensure'\n", s.vis[0]?s.vis:"unknown");
     return 0;
 }
 
@@ -1529,7 +1533,7 @@ static void try_select_profile(int fd){
     if(px && py){
         int x=atoi(px+4), y=atoi(py+4);
         if(x>0 && y>0){
-            fprintf(stderr,"[tvplay] pilih profil (auto, layar pemilih muncul)\n");
+            TLOGF("[tvplay] pilih profil (auto, layar pemilih muncul)\n");
             g_tap_site="profil"; cdp_tap(fd,x,y);
             sleep_ms(3000);
         }
@@ -1596,10 +1600,10 @@ static char g_last_open_vid[16] = {0};
 static int cmd_play(int *fdp, int *portp, const char *query){
     int fd=*fdp;
     g_last_open_vid[0]=0;
-    fprintf(stderr,"[tvplay] resolve: %s\n", query);
+    TLOGF("[tvplay] resolve: %s\n", query);
     char *id = resolve_query_to_id(query);
     if(!id){ fprintf(stderr,"error: tidak bisa menemukan videoId untuk query '%s'\n", query); return 2; }
-    fprintf(stderr,"[tvplay] videoId: %s\n", id);
+    TLOGF("[tvplay] videoId: %s\n", id);
     /* Untuk input berupa id/URL, ambil judulnya supaya bisa dibuka lewat
        pencarian (jalur tanpa reload/splash). Gagal ambil judul -> cari id-nya. */
     char *title_tmp=NULL, title_q[512]={0};
@@ -1610,13 +1614,13 @@ static int cmd_play(int *fdp, int *portp, const char *query){
             title_to_query(title_tmp,title_q,sizeof(title_q));
             stext = *title_q ? title_q : title_tmp;
         } else stext = id;
-        fprintf(stderr,"[tvplay] teks pencarian: %s\n", stext);
+        TLOGF("[tvplay] teks pencarian: %s\n", stext);
     }
     g_query_text = stext;
 
     /* jika cold start menampilkan pemilih profil, pilih dulu agar tidak ada double-picker */
     if(picker_visible_cdp(fd)){
-        fprintf(stderr,"[tvplay] pemilih profil terdeteksi (cold start), pilih profil dulu\n");
+        TLOGF("[tvplay] pemilih profil terdeteksi (cold start), pilih profil dulu\n");
         try_select_profile(fd);
         sleep_ms(800);
     }
@@ -1629,14 +1633,14 @@ static int cmd_play(int *fdp, int *portp, const char *query){
     pstate s0; memset(&s0,0,sizeof(s0));
     int pre_opened=0, from_watch=0;
     if(read_state(fd,&s0)==0 && on_watch(&s0) && strcmp(s0.vid,id)!=0){
-        fprintf(stderr,"[tvplay] halaman watch memutar video lain (%s) -> keluar dulu, target dibuka lewat pencarian\n", s0.vid);
+        TLOGF("[tvplay] halaman watch memutar video lain (%s) -> keluar dulu, target dibuka lewat pencarian\n", s0.vid);
         from_watch=1;
         if(leave_watch(fd)==0){
             if(getenv("TVPLAY_DEBUG")){
                 char *h=eval_value(fd,"location.hash||'-'",3000);
-                fprintf(stderr,"[tvplay] keluar dari halaman watch (hash=%s)\n", h?h:"?");
+                TLOGF("[tvplay] keluar dari halaman watch (hash=%s)\n", h?h:"?");
                 if(h) free(h);
-            } else fprintf(stderr,"[tvplay] keluar dari halaman watch (tidak perlu splash)\n");
+            } else TLOGF("[tvplay] keluar dari halaman watch (tidak perlu splash)\n");
         }
     }
 
@@ -1652,7 +1656,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
     /* kalau yang terbuka ternyata upload lain (id persis tidak ada di hasil
        pencarian), pakai id yang benar-benar terbuka agar verifikasi konsisten */
     if(pre_opened && g_last_open_vid[0] && strcmp(g_last_open_vid,id)!=0){
-        fprintf(stderr,"[tvplay] terbuka video %s (diminta %s) -> dipakai video yang terbuka\n",
+        TLOGF("[tvplay] terbuka video %s (diminta %s) -> dipakai video yang terbuka\n",
                 g_last_open_vid, id);
         free(id); id=strdup(g_last_open_vid);
     }
@@ -1666,7 +1670,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
     if(!pre_opened){
         char *res = eval_value(fd, expr, 4000);
         if(!res){ fprintf(stderr,"error: gagal memanggil loadVideoById\n"); free(id); return 3; }
-        fprintf(stderr,"[tvplay] call: %s\n", res);
+        TLOGF("[tvplay] call: %s\n", res);
         if(!json_ok(res)){
             fprintf(stderr,"error: loadVideoById gagal: %s\n", res);
             free(res); free(id); return 3;
@@ -1688,7 +1692,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         if(read_state(fd,&s)<0) continue;
         if(s.paused!=0 && s.rs<=1 && try_confirm_play(fd)){ sleep_ms(500); read_state(fd,&s); }
         if(getenv("TVPLAY_DEBUG") || i==0)
-            fprintf(stderr,"[tvplay] tick %d vid=%s t=%.1f dur=%.1f paused=%s rs=%d\n", i, s.vid, s.t, s.dur, (s.paused==1?"true":(s.paused==0?"false":"unknown")), s.rs);
+            TLOGF("[tvplay] tick %d vid=%s t=%.1f dur=%.1f paused=%s rs=%d\n", i, s.vid, s.t, s.dur, (s.paused==1?"true":(s.paused==0?"false":"unknown")), s.rs);
         if(on_watch(&s) && !strcmp(s.vid,id) && dur_valid(s.dur) && s.paused==0 && (s.t>0.2 || s.rs>=2)){
             if(prev_t>=0 && s.t-prev_t>0.15){ delta=s.t-prev_t; good=1; break; }  /* sudah terbukti maju */
             prev_t=s.t; good=1;   /* kandidat: butuh 1 sampel lagi */
@@ -1722,7 +1726,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
                     sleep_ms(w2[i]);
                     if(read_state(fd,&s)<0) continue;
                     if(getenv("TVPLAY_DEBUG"))
-                        fprintf(stderr,"[tvplay] retry tick %d t=%.1f dur=%.1f rs=%d paused=%s\n", i, s.t, s.dur, s.rs, (s.paused==1?"true":(s.paused==0?"false":"unknown")));
+                        TLOGF("[tvplay] retry tick %d t=%.1f dur=%.1f rs=%d paused=%s\n", i, s.t, s.dur, s.rs, (s.paused==1?"true":(s.paused==0?"false":"unknown")));
                     if(on_watch(&s) && !strcmp(s.vid,id) && dur_valid(s.dur) && s.paused==0 && (s.t>0.2 || s.rs>=2)){
                         if(prev2>=0 && s.t-prev2>0.15){ delta=s.t-prev2; good=1; break; }
                         prev2=s.t; good=1;
@@ -1741,7 +1745,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         /* posisi lama HANYA untuk video yang sama; video lain mulai dari 0 */
         double pos0 = (!strcmp(s.vid,id) && s.dur>1.0 && s.t>1.0)? s.t : 0.0;
         for(int attempt=0; attempt<2 && !good; attempt++){
-            fprintf(stderr,"[tvplay] buka halaman watch (percobaan %d, hash=%s wt=%d)\n",
+            TLOGF("[tvplay] buka halaman watch (percobaan %d, hash=%s wt=%d)\n",
                 attempt+1, s.hash[0]?s.hash:"?", s.wt);
             recovered=1;
             if(open_watch(fd,id,pos0,0)!=0) continue;
@@ -1768,7 +1772,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         }
         if(!good){
             double posr=(!strcmp(s.vid,id) && s.dur>1.0 && s.t>1.0)? s.t : pos0;
-            fprintf(stderr,"[tvplay] halaman watch tidak bisa dipakai -> relaunch (last resort)\n");
+            TLOGF("[tvplay] halaman watch tidak bisa dipakai -> relaunch (last resort)\n");
             if(recover_foreground(&fd,portp,id,posr)==0){
                 recovered=1;
                 double tb=s.t; sleep_ms(700); read_state(fd,&s); delta=s.t-tb;
@@ -1789,7 +1793,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         for(int i=0;i<2;i++){
             if(i>0 && plane==1) break;
             double p0=(ppos>1.0)?ppos:0.0;
-            fprintf(stderr,"[tvplay] gambar belum tampil (plane=%d) -> muat ulang video di %.1f s\n", plane, p0);
+            TLOGF("[tvplay] gambar belum tampil (plane=%d) -> muat ulang video di %.1f s\n", plane, p0);
             if(load_at(fd,id,p0)!=0) break;
             double tb=s.t;
             for(int k=0;k<6;k++){
@@ -1802,7 +1806,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
             plane=plane_visible(fd,&ppos);
         }
         if(plane==0)
-            fprintf(stderr,"[tvplay] peringatan: gambar masih belum tampil setelah muat ulang\n");
+            TLOGF("[tvplay] peringatan: gambar masih belum tampil setelah muat ulang\n");
     }
 
     int loop_rc = apply_loop(fd, OPT_LOOP);
@@ -1829,7 +1833,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         pstate st2; memset(&st2,0,sizeof(st2));
         if(read_state(fd,&st2)==0 && (!watch_visible(&st2) || strcmp(st2.vid,id)!=0)){
             double pos2=(!strcmp(st2.vid,id) && st2.dur>1.0 && st2.t>1.0)?st2.t:0.0;
-            fprintf(stderr,"[tvplay] pasca-recovery halaman reset (hash=%s vid=%s) -> pulihkan murah\n",
+            TLOGF("[tvplay] pasca-recovery halaman reset (hash=%s vid=%s) -> pulihkan murah\n",
                 st2.hash[0]?st2.hash:"?", st2.vid[0]?st2.vid:"-");
             if(load_at(fd,id,pos2)==0){
                 double tb=st2.t; int st_ok=0;
@@ -1862,7 +1866,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
             "history.replaceState(null,'','#/watch?v=%s&list=RD%s');return 'synced';}"
             "catch(e){return String(e);}})()", id, id, id);
         char *sr=eval_value(fd,sexpr,1500);
-        if(sr){ if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] hash sync: %s\n",sr); free(sr); }
+        if(sr){ if(getenv("TVPLAY_DEBUG")) TLOGF("[tvplay] hash sync: %s\n",sr); free(sr); }
     }
 
     /* berhenti otomatis kalau pengguna kembali ke beranda */
@@ -1880,7 +1884,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         /* cache yang menyesatkan dibuang supaya percobaan berikutnya mencari
            ulang. Aturan "putar hasil teratas" tidak diubah. */
         if(g_cache_used_for[0]){
-            if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] play gagal -> buang cache '%s'\n", g_cache_used_for);
+            if(getenv("TVPLAY_DEBUG")) TLOGF("[tvplay] play gagal -> buang cache '%s'\n", g_cache_used_for);
             cache_drop_query(g_cache_used_for);
         }
         if(strcmp(s.vid,id)!=0) fprintf(stderr,"warn: vid mismatch (got %s expected %s)\n", s.vid, id);
@@ -1911,7 +1915,7 @@ static int try_confirm_play(int fd){
     const char *px=strstr(v,"\"x\":"); const char *py=strstr(v,"\"y\":");
     int x=px?atoi(px+4):0, y=py?atoi(py+4):0;
     if(x>0 && y>0){
-        fprintf(stderr,"[tvplay] dialog konfirmasi terdeteksi -> klik 'putar' (%d,%d)\n", x, y);
+        TLOGF("[tvplay] dialog konfirmasi terdeteksi -> klik 'putar' (%d,%d)\n", x, y);
         g_tap_site="dialog-putar"; cdp_tap(fd,x,y);
         free(v);
         return 1;
@@ -1923,20 +1927,20 @@ static int try_confirm_play(int fd){
 /* recovery reload dinonaktifkan (sesuai permintaan): jangan reload halaman agar tidak ada splash */
 static int recover_reload(int fd, const char *id){
     (void)fd; (void)id;
-    fprintf(stderr,"[tvplay] fallback reload dinonaktifkan (skip hard reload)\n");
+    TLOGF("[tvplay] fallback reload dinonaktifkan (skip hard reload)\n");
     return -1;
 }
 
 /* paksa app tampil ke depan: kill + launch ulang (satu-satunya cara yang bekerja
    saat app "audio-only" di background), lalu load video lagi dari posisi terakhir. */
 static int recover_foreground(int *fdp, int *portp, const char *id, double pos){
-    fprintf(stderr,"[tvplay] pemutar tidak sehat -> restart app ke depan (last resort)\n");
+    TLOGF("[tvplay] pemutar tidak sehat -> restart app ke depan (last resort)\n");
     char *tok=read_token();
     if(!tok) return -1;
     char auth[1200]; snprintf(auth,sizeof(auth),"Bearer %s", tok); free(tok);
     char path[256]; snprintf(path,sizeof(path),"/api/v2/applications/%s", APP_ID);
     int d=http_delete(TV_HOST,8001,path,auth);
-    fprintf(stderr,"[tvplay] app ditutup (rc=%d)\n", d);
+    TLOGF("[tvplay] app ditutup (rc=%d)\n", d);
     double tstop=now_ms()+6000;
     while(now_ms()<tstop){ sleep_ms(150); if(app_running_rest()==0) break; }
     if(*fdp>=0){ close(*fdp); *fdp=-1; }
@@ -1958,7 +1962,7 @@ static int recover_foreground(int *fdp, int *portp, const char *id, double pos){
         *fdp=-1;
         backoff = backoff<1000 ? backoff*2 : 1000;
     }
-    if(!got){ fprintf(stderr,"[tvplay] gagal menyiapkan halaman setelah restart\n"); return -1; }
+    if(!got){ TLOGF("[tvplay] gagal menyiapkan halaman setelah restart\n"); return -1; }
     wait_for_player_api(*fdp, 8000);
     g_last_open_reload=1;   /* cold start: risiko layar hitam+audio perlu cek layer */
 
@@ -1972,7 +1976,7 @@ static int recover_foreground(int *fdp, int *portp, const char *id, double pos){
     char *lr=eval_value(*fdp,expr,4000);
     if(!lr) return -1;
     int lrc=json_ok(lr);
-    fprintf(stderr,"[tvplay] load(%s,pos=%.1f): %s\n", id, pos, lr);
+    TLOGF("[tvplay] load(%s,pos=%.1f): %s\n", id, pos, lr);
     free(lr);
     if(!lrc) return -1;
     if(try_confirm_play(*fdp)) sleep_ms(500);
@@ -1982,7 +1986,7 @@ static int recover_foreground(int *fdp, int *portp, const char *id, double pos){
     for(int i=0;i<14;i++){
         sleep_ms(350);
         if(picker_visible_cdp(*fdp)){
-            fprintf(stderr,"[tvplay] pemilih profil muncul, pilih profil\n");
+            TLOGF("[tvplay] pemilih profil muncul, pilih profil\n");
             try_select_profile(*fdp);
             sleep_ms(900);
             char *r2=eval_value(*fdp,expr,4000); if(r2) free(r2);
@@ -1998,9 +2002,9 @@ static int recover_foreground(int *fdp, int *portp, const char *id, double pos){
             }
         }
     }
-    if(!settled) fprintf(stderr,"[tvplay] peringatan: video belum terkonfirmasi setelah restore\n");
+    if(!settled) TLOGF("[tvplay] peringatan: video belum terkonfirmasi setelah restore\n");
     apply_loop(*fdp, OPT_LOOP);
-    fprintf(stderr,"[tvplay] app di depan, video dipulihkan (%s)\n", id);
+    TLOGF("[tvplay] app di depan, video dipulihkan (%s)\n", id);
     return 0;
 }
 
@@ -2027,11 +2031,11 @@ static int cmd_ensure(int *fdp){
             char *r=eval_value(fd,expr,4000);
             if(r){
                 loaded = json_ok(r);
-                if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] restore last vid %s: %s\n", last, r);
+                if(getenv("TVPLAY_DEBUG")) TLOGF("[tvplay] restore last vid %s: %s\n", last, r);
                 free(r);
             }
             if(loaded){
-                fprintf(stderr,"[tvplay] restore video terakhir: %s\n", last);
+                TLOGF("[tvplay] restore video terakhir: %s\n", last);
                 for(int i=0;i<8;i++){
                     sleep_ms(200);
                     read_state(fd,&s);
@@ -2057,7 +2061,7 @@ static int cmd_ensure(int *fdp){
         int plane=plane_visible(fd,&ppos);
         for(int i=0;i<2 && (plane==0 || plane==-2);i++){
             double p0=(ppos>1.0)?ppos:0.0;
-            fprintf(stderr,"[tvplay] gambar belum tampil (plane=%d) -> muat ulang video di %.1f s\n", plane, p0);
+            TLOGF("[tvplay] gambar belum tampil (plane=%d) -> muat ulang video di %.1f s\n", plane, p0);
             if(load_at(fd,s.vid,p0)!=0) break;
             double tb=s.t;
             for(int k=0;k<6;k++){
@@ -2083,9 +2087,9 @@ static int cmd_ensure(int *fdp){
         (s.loop==1?"true":(s.loop==0?"false":"unknown")));
     *fdp=fd;
     if(!ok){
-        if(delta<=0.3) fprintf(stderr,"[tvplay] posisi tidak maju (delta=%.1f)\n", delta);
-        if(!on_watch(&s)) fprintf(stderr,"[tvplay] belum di halaman watch (hash=%s)\n", s.hash[0]?s.hash:"?");
-        if(s.paused!=0) fprintf(stderr,"[tvplay] paused=%d\n", s.paused);
+        if(delta<=0.3) TLOGF("[tvplay] posisi tidak maju (delta=%.1f)\n", delta);
+        if(!on_watch(&s)) TLOGF("[tvplay] belum di halaman watch (hash=%s)\n", s.hash[0]?s.hash:"?");
+        if(s.paused!=0) TLOGF("[tvplay] paused=%d\n", s.paused);
     }
     return ok?0:4;
 }
@@ -2140,7 +2144,7 @@ static int load_at(int fd, const char *id, double pos){
     if(h) free(h);
     if(!okw){
         if(getenv("TVPLAY_DEBUG"))
-            fprintf(stderr,"[tvplay] load_at: bukan halaman watch setelah load, butuh recovery (hash bukan watch)\n");
+            TLOGF("[tvplay] load_at: bukan halaman watch setelah load, butuh recovery (hash bukan watch)\n");
         return -1;
     }
     return 0;
@@ -2194,7 +2198,7 @@ static int open_watch_native(int fd, const char *id, double pos, int quick){
        sudah ada sejak awal, tidak perlu menunggu feed lambat (cold start). */
     if(find_target_tile(fd,id,quick?3:4,quick?150:150,&x,&y)!=0) return -2;
 
-    fprintf(stderr,"[tvplay] klik kartu video target (%d,%d) -> navigasi watch tanpa reload\n", x, y);
+    TLOGF("[tvplay] klik kartu video target (%d,%d) -> navigasi watch tanpa reload\n", x, y);
     g_tap_site="kartu"; cdp_tap(fd,x,y);
     for(int i=0;i<12;i++){
         sleep_ms(200);
@@ -2308,7 +2312,7 @@ static int kb_clear(int fd, char *map, size_t cap){
         if(m<=0) return 0;
         if(m>=n){
             if(getenv("TVPLAY_DEBUG"))
-                fprintf(stderr,"[tvplay] HAPUS tidak mengurangi teks (%d->%d) -> berhenti\n", n, m);
+                TLOGF("[tvplay] HAPUS tidak mengurangi teks (%d->%d) -> berhenti\n", n, m);
             return -1;
         }
     }
@@ -2360,7 +2364,7 @@ static int click_guide_search(int fd){
     int x=0,y=0; if(px&&py){ x=atoi(px+4); y=atoi(py+4); }
     free(r);
     if(x<=0||y<=0) return -1;
-    fprintf(stderr,"[tvplay] buka pencarian via panduan Telusuri (%d,%d)\n", x,y);
+    TLOGF("[tvplay] buka pencarian via panduan Telusuri (%d,%d)\n", x,y);
     g_tap_site="guide-telusuri"; cdp_tap(fd,x,y);
     return 0;
 }
@@ -2394,7 +2398,7 @@ static int ensure_search_open(int fd){
         for(int pass=0; pass<2; pass++){
             for(int i=0;i<n;i++){
                 int tx=pts[i][0], ty=pts[i][1];
-                fprintf(stderr,"[tvplay] buka kotak telusur: tap (%d,%d) hash=%s attempt=%d\n",
+                TLOGF("[tvplay] buka kotak telusur: tap (%d,%d) hash=%s attempt=%d\n",
                         tx,ty,st.hash[0]?st.hash:"#/?", pass*n+i+1);
                 g_tap_site="buka-kotak"; cdp_tap(fd,tx,ty);
                 for(int w=0; w<8; w++){
@@ -2412,7 +2416,7 @@ static int ensure_search_open(int fd){
         }
     }
     if(getenv("TVPLAY_DEBUG"))
-        fprintf(stderr,"[tvplay] kotak telusur tidak membuka papan tombol\n");
+        TLOGF("[tvplay] kotak telusur tidak membuka papan tombol\n");
     return -1;
 }
 
@@ -2446,7 +2450,7 @@ static int kb_wait_prefix(int fd, const char *want, int k){
 
 static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
     (void)id;
-    if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] kb_type_scan mulai: %s\n", q);
+    if(getenv("TVPLAY_DEBUG")) TLOGF("[tvplay] kb_type_scan mulai: %s\n", q);
     char map[6144], want[512];
     expect_text(q,want,sizeof(want));
     int wl=(int)strlen(want);
@@ -2460,11 +2464,11 @@ static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
         if(kb_fetch(fd,map,sizeof(map))==0 && kb_has(map,"TELUSURI")) got_map=1;
     }
     if(!got_map){
-        if(dbg) fprintf(stderr,"[tvplay] pencarian: papan tombol tidak terlihat (timeout)\n");
+        if(dbg) TLOGF("[tvplay] pencarian: papan tombol tidak terlihat (timeout)\n");
         return -1;
     }
     if(kb_clear(fd,map,sizeof(map))!=0){
-        if(dbg) fprintf(stderr,"[tvplay] pencarian: kotak telusur tidak bisa dikosongkan\n");
+        if(dbg) TLOGF("[tvplay] pencarian: kotak telusur tidak bisa dikosongkan\n");
         return -1;
     }
     int k=0;
@@ -2519,7 +2523,7 @@ static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
         }
         if(!done){
             char *got=searchbox_text(fd);
-            fprintf(stderr,"[tvplay] pencarian: ketukan '%s' tidak masuk (kotak '%s')\n",
+            TLOGF("[tvplay] pencarian: ketukan '%s' tidak masuk (kotak '%s')\n",
                     digit?"(angka)":label, got?got:"(null)");
             free(got);
             return -1;
@@ -2528,7 +2532,7 @@ static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
     }
     if(dbg){
         char *got=searchbox_text(fd);
-        fprintf(stderr,"[tvplay] pencarian: selesai ketik %.2fs (kotak '%s', %d ketuk, jeda %d ms)\n",
+        TLOGF("[tvplay] pencarian: selesai ketik %.2fs (kotak '%s', %d ketuk, jeda %d ms)\n",
                 (now_ms()-t0)/1000.0, got?got:"(null)", k, delay_ms);
         free(got);
     }
@@ -2558,7 +2562,7 @@ static int submit_search(int fd, const char *query){
         if(px&&py){
             int x=atoi(px+4), y=atoi(py+4);
             if(x>0&&y>0){
-                fprintf(stderr,"[tvplay] jalankan pencarian via saran (%d,%d)\n", x, y);
+                TLOGF("[tvplay] jalankan pencarian via saran (%d,%d)\n", x, y);
                 g_tap_site="saran"; cdp_tap(fd,x,y);
                 free(r);
                 return 0;
@@ -2586,10 +2590,10 @@ static int ensure_home(int fd){
         int safe = on_watch(&s) || !strncmp(s.hash,"#/search",8);
         if(!safe){
             if(getenv("TVPLAY_DEBUG"))
-                fprintf(stderr,"[tvplay] beranda: route tidak dikenal (%s), jangan BACK\n", s.hash);
+                TLOGF("[tvplay] beranda: route tidak dikenal (%s), jangan BACK\n", s.hash);
             return -1;
         }
-        if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] beranda: BACK dari %s\n", s.hash);
+        if(getenv("TVPLAY_DEBUG")) TLOGF("[tvplay] beranda: BACK dari %s\n", s.hash);
         send_back_key(fd);
         sleep_ms(600);
     }
@@ -2625,7 +2629,7 @@ static int pick_result_any(int fd, int tries, int delay_ms, char *outid, size_t 
         if(px&&py){ x=atoi(px+4); y=atoi(py+4); }
         free(r);
         if(x>0&&y>0){
-            fprintf(stderr,"[tvplay] klik kartu hasil teratas di (%d,%d)\n", x, y);
+            TLOGF("[tvplay] klik kartu hasil teratas di (%d,%d)\n", x, y);
             g_tap_site="hasil-teratas"; cdp_tap(fd,x,y);
             return 0;
         }
@@ -2658,13 +2662,13 @@ static int open_watch_search(int fd, const char *id, const char *query){
         }
         if(ensure_search_open(fd)!=0){
             if(getenv("TVPLAY_DEBUG"))
-                fprintf(stderr,"[tvplay] pencarian: kotak telusur tidak siap (percobaan %d)\n", attempt+1);
+                TLOGF("[tvplay] pencarian: kotak telusur tidak siap (percobaan %d)\n", attempt+1);
             sleep_ms(500);
             continue;
         }
         if(kb_type_scan(fd,query,id,45)<0){ sleep_ms(400); continue; }
         if(submit_search(fd,query)!=0){
-            if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] pencarian: gagal menjalankan pencarian\n");
+            if(getenv("TVPLAY_DEBUG")) TLOGF("[tvplay] pencarian: gagal menjalankan pencarian\n");
             continue;
         }
         /* tidak ada patokan videoId: putar hasil teratas.
@@ -2678,7 +2682,7 @@ static int open_watch_search(int fd, const char *id, const char *query){
             pstate st; memset(&st,0,sizeof(st));
             if(read_state(fd,&st)==0 && on_watch(&st) && st.vid[0])
                 snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",st.vid);
-            fprintf(stderr,"[tvplay] watch dibuka via hasil pencarian teratas (%s, tanpa reload)\n",
+            TLOGF("[tvplay] watch dibuka via hasil pencarian teratas (%s, tanpa reload)\n",
                     g_last_open_vid[0]?g_last_open_vid:"?");
             return 0;
         }
@@ -2687,7 +2691,7 @@ static int open_watch_search(int fd, const char *id, const char *query){
         {
             char kbmap[6144];
             if(kb_fetch(fd,kbmap,sizeof(kbmap))==0 && kb_has(kbmap,"TELUSURI")){
-                fprintf(stderr,"[tvplay] belum ada hasil -> tekan TELUSURI (submit pencarian)\n");
+                TLOGF("[tvplay] belum ada hasil -> tekan TELUSURI (submit pencarian)\n");
                 g_tap_site="TELUSURI"; kb_tap_mode(fd,kbmap,"TELUSURI",0);
                 sleep_ms(300);
             }
@@ -2696,7 +2700,7 @@ static int open_watch_search(int fd, const char *id, const char *query){
             pstate st; memset(&st,0,sizeof(st));
             if(read_state(fd,&st)==0 && on_watch(&st) && st.vid[0])
                 snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",st.vid);
-            fprintf(stderr,"[tvplay] watch dibuka via hasil pencarian teratas (%s, tanpa reload)\n",
+            TLOGF("[tvplay] watch dibuka via hasil pencarian teratas (%s, tanpa reload)\n",
                     g_last_open_vid[0]?g_last_open_vid:"?");
             return 0;
         }
@@ -2705,7 +2709,7 @@ static int open_watch_search(int fd, const char *id, const char *query){
                 "(function(){var ls=document.querySelectorAll('yt-lockup-view-model');"
                 "return JSON.stringify({hash:location.hash,lockups:ls.length,"
                 "txt:(document.body.innerText||'').replace(/\\s+/g,' ').slice(0,140)});})()",2500);
-            if(d){ fprintf(stderr,"[tvplay] diagnosa hasil: %s\n", d); free(d); }
+            if(d){ TLOGF("[tvplay] diagnosa hasil: %s\n", d); free(d); }
         }
         sleep_ms(400);
     }
@@ -2725,31 +2729,31 @@ static int open_watch(int fd, const char *id, double pos, int quick){
     g_last_open_reload=0;
     if(getenv("TVPLAY_DEBUG")){
         pstate d; memset(&d,0,sizeof(d));
-        if(read_state(fd,&d)==0) fprintf(stderr,"[tvplay] open_watch mulai: hash=%s wt=%d vid=%s\n", d.hash, d.wt, d.vid);
+        if(read_state(fd,&d)==0) TLOGF("[tvplay] open_watch mulai: hash=%s wt=%d vid=%s\n", d.hash, d.wt, d.vid);
     }
     /* Cek kartu di beranda singkat saja: kalau tidak ada, jalur pencarian jauh
        lebih cepat daripada menunggu feed beranda (cold start). */
     int on_search = strstr(s.hash,"#/search")!=NULL;
-    if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] open_watch: hash awal=%s\n", s.hash);
+    if(getenv("TVPLAY_DEBUG")) TLOGF("[tvplay] open_watch: hash awal=%s\n", s.hash);
     if(!on_search && open_watch_native(fd,id,pos,1)==0){
-        fprintf(stderr,"[tvplay] halaman watch dibuka via kartu video target (tanpa reload, tanpa splash)\n");
+        TLOGF("[tvplay] halaman watch dibuka via kartu video target (tanpa reload, tanpa splash)\n");
         return 0;
     }
     if(getenv("TVPLAY_DEBUG")){
         pstate d; memset(&d,0,sizeof(d));
-        if(read_state(fd,&d)==0) fprintf(stderr,"[tvplay] setelah kartu beranda: hash=%s wt=%d\n", d.hash, d.wt);
+        if(read_state(fd,&d)==0) TLOGF("[tvplay] setelah kartu beranda: hash=%s wt=%d\n", d.hash, d.wt);
     }
     /* jalur kedua: halaman pencarian (tetap tanpa reload -> tanpa splash/black).
        Kadang kotak telusur belum siap tepat setelah kembali dari watch; beri
        jeda lalu coba lagi sebelum menyerah ke reload. */
     for(int t=0; t<3; t++){
         if(g_query_text && open_watch_search(fd,id,g_query_text)==0){
-            fprintf(stderr,"[tvplay] halaman watch dibuka via hasil pencarian (tanpa reload, tanpa splash)\n");
+            TLOGF("[tvplay] halaman watch dibuka via hasil pencarian (tanpa reload, tanpa splash)\n");
             return 0;
         }
         if(t<2) sleep_ms(t==0?600:1200);
     }
-    fprintf(stderr,"[tvplay] fallback reload dinonaktifkan (skip reload halaman)\n");
+    TLOGF("[tvplay] fallback reload dinonaktifkan (skip reload halaman)\n");
     return -1;
 }
 
@@ -2967,7 +2971,7 @@ static int cmd_simple(int fd, const char *js, const char *label){
 static int cmd_nextprev(int fd, int is_next){
     int prev_loop = saved_loop();
     if(prev_loop < 0) prev_loop = 1; /* default aman: nyalakan lagi */
-    fprintf(stderr,"[tvplay] repeat off -> %s -> repeat on\n", is_next?"next":"prev");
+    TLOGF("[tvplay] repeat off -> %s -> repeat on\n", is_next?"next":"prev");
     apply_loop(fd,0);
     write_small_file(LOOP_PATH,"0");
 
@@ -3118,7 +3122,7 @@ static int cmd_seek(int fd, int argc, char **argv, int argi, int mode){
         sleep_ms(250);
         pstate s;
         if(read_state(fd,&s)==0){
-            fprintf(stderr,"[tvplay] pos now t=%.1f/%.1f paused=%s\n", s.t, s.dur, (s.paused==1?"true":(s.paused==0?"false":"unknown")));
+            TLOGF("[tvplay] pos now t=%.1f/%.1f paused=%s\n", s.t, s.dur, (s.paused==1?"true":(s.paused==0?"false":"unknown")));
         }
     }
     free(r);
@@ -3144,6 +3148,10 @@ int main(int argc, char **argv){
     const char *envd=getenv("TV_DMR_PORT"); if(envd&&*envd) TV_DMR_PORT=atoi(envd);
     const char *envl=getenv("TVPLAY_REPEAT");
     if(envl && *envl) OPT_LOOP = (!strcmp(envl,"1")||!strcmp(envl,"on")||!strcmp(envl,"true")) ? 1 : 0;
+    const char *envq=getenv("TVPLAY_QUIET");
+    if(envq && *envq && strcmp(envq,"0")) g_quiet=1;
+    /* flag global -q/--quiet (boleh di mana saja) */
+    { int w=1; for(int i=1;i<argc;i++){ if(!strcmp(argv[i],"-q")||!strcmp(argv[i],"--quiet")) g_quiet=1; else argv[w++]=argv[i]; } argc=w; }
     if(argc>=2 && (!strcmp(argv[1],"-h")||!strcmp(argv[1],"--help"))){ usage(); return 0; }
 
     /* decide command */
@@ -3209,7 +3217,7 @@ int main(int argc, char **argv){
     if(cmd_needs_cdp(cmd) && strcmp(cmd,"ensure")){
         int cached=get_port();
         if(cached<=0 || !port_alive(cached)){
-            fprintf(stderr,"[tvplay] port CDP mati -> ensure dulu, lalu lanjut %s\n", cmd);
+            TLOGF("[tvplay] port CDP mati -> ensure dulu, lalu lanjut %s\n", cmd);
             int erc=cmd_ensure(&fd);
             if(fd<0){
                 fprintf(stderr,"error: ensure gagal, perintah dibatalkan (rc=%d)\n", erc);
@@ -3219,7 +3227,7 @@ int main(int argc, char **argv){
             port=get_port();
             if(port<=0) port=cached;
             g_port=port;
-            if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] ensure preflight rc=%d, lanjut %s (port=%d)\n", erc, cmd, port);
+            if(getenv("TVPLAY_DEBUG")) TLOGF("[tvplay] ensure preflight rc=%d, lanjut %s (port=%d)\n", erc, cmd, port);
         }
     }
 

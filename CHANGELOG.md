@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.6 — 2026-12-15
+
+- **Mode senyap (`-q` / `--quiet` / `TVPLAY_QUIET=1`)**: semua log status `[tvplay]` ke stderr bisa dibisukan. Output hasil (stdout) tetap normal.
+  - Contoh: `tvplay -q play "judul"` atau `TVPLAY_QUIET=1 tvplay status`
+- `TVPLAY_DEBUG` / `TVPLAY_TRACE` tetap berfungsi seperti sebelumnya (hanya aktif bila diset), dan kini juga ikut dibisukan oleh mode senyap.
+
 ## v1.0.5 — 2026-12-15
 
 ### Perubahan
