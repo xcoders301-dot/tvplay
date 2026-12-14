@@ -2248,15 +2248,6 @@ static int kb_type_scan(int fd, const char *q, const char *id, int delay_ms){
     return 1;
 }
 
-static int wait_watch_target(int fd, const char *id){
-    for(int i=0;i<14;i++){
-        sleep_ms(180);
-        pstate s; memset(&s,0,sizeof(s));
-        if(read_state(fd,&s)==0 && watch_visible(&s) && !strcmp(s.vid,id)) return 0;
-    }
-    return -1;
-}
-
 /* Jalankan pencarian setelah teks diketik: ketuk baris saran yang teksnya persis
    query (YouTube TV menjalankan pencarian saat saran dipilih). Kalau tidak ada,
    pakai tombol TELUSURI di papan tombol. */
@@ -2294,42 +2285,6 @@ static int submit_search(int fd, const char *query){
     return -1;
 }
 
-/* Cari hasil pencarian yang PASTI video target: anchor di dalam
-   yt-lockup-view-model yang href-nya memuat v=<id> (bukan cocok-cocokan
-   thumbnail, yang bisa berujung memutar video sebelah). Hasil yang berada di
-   luar layar diklik lewat JS (navigasi internal, tetap tanpa reload). */
-static int pick_result_lockup(int fd, const char *id, int tries, int delay_ms){
-    for(int i=0;i<tries;i++){
-        if(i) sleep_ms(delay_ms);
-        char expr[2000];
-        snprintf(expr,sizeof(expr),
-            "(function(){var id='%s';var ls=document.querySelectorAll('yt-lockup-view-model'),best=null,clicked=0;"
-            "for(var i=0;i<ls.length;i++){var e=ls[i],as=e.querySelectorAll('a[href]'),hit=null;"
-            "for(var j=0;j<as.length;j++){if((as[j].getAttribute('href')||'').indexOf('v='+id)>=0){hit=as[j];break;}}"
-            "if(!hit)continue;var b=e.getBoundingClientRect();if(b.width<200||b.height<120)continue;"
-            "var cx=Math.round(b.left+b.width/2),cy=Math.round(b.top+b.height/2);"
-            "if(cy<120||cy>1050||cx<40||cx>1900){try{hit.click();clicked=1;}catch(err){}break;}"
-            "var h=document.elementFromPoint(cx,cy);"
-            "if(h&&(h===e||e.contains(h)||(h.contains&&h.contains(e)))){best={x:cx,y:cy};break;}}"
-            "return best?JSON.stringify({x:best.x,y:best.y}):(clicked?'{\"clicked\":1}':'');})()", id);
-        char *r=eval_value(fd,expr,2500);
-        if(!r) continue;
-        if(strstr(r,"clicked")){ free(r); return 1; }   /* sudah diklik lewat JS */
-        const char *px=strstr(r,"\"x\":"); const char *py=strstr(r,"\"y\":");
-        int ok=-1, x=0, y=0;
-        if(px&&py){ x=atoi(px+4); y=atoi(py+4); }
-        free(r);
-        if(x>0&&y>0){
-            fprintf(stderr,"[tvplay] klik hasil pencarian yang cocok videoId (%d,%d)\n", x, y);
-            g_tap_site="hasil"; cdp_tap(fd,x,y);
-            snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",id);
-            ok=0;
-        }
-        if(ok==0) return 0;
-    }
-    return -1;
-}
-
 /* Pastikan berada di BERANDA (#/). Di beranda kotak telusur selalu memfokuskan
    diri dan memunculkan papan tombol; di halaman hasil (#/search?) papan tombol
    kadang tersembunyi dan ketukan pada kotak tidak memunculkannya lagi.
@@ -2356,44 +2311,73 @@ static int ensure_home(int fd){
     return -1;
 }
 
-/* Ambil hasil pencarian PALING ATAS (pojok kiri-atas) yang benar-benar video.
-   Dipakai hanya kalau upload dengan videoId persis tidak ada di daftar hasil:
-   lebih baik memutar upload lain dari lagu yang sama daripada tidak memutar
-   apa pun. Mengembalikan videoId yang diklik lewat outid. */
+/* Ketuk hasil pencarian PALING ATAS (baris pertama, paling kiri). Tidak ada
+   patokan videoId: YouTube sering menampilkan upload lain untuk judul yang
+   sama, dan mencocokkan id membuat pencarian "berhasil" tapi tidak memutar
+   apa pun. Hasil playlist/Mix (href memuat list=) dihindari kalau ada video
+   tunggal. Hasil di luar layar diklik lewat JS (navigasi internal, tanpa
+   reload halaman). */
 static int pick_result_any(int fd, int tries, int delay_ms, char *outid, size_t cap){
+    int saw=0;
     for(int i=0;i<tries;i++){
         if(i) sleep_ms(delay_ms);
         char *r=eval_value(fd,
-            "(function(){var ls=document.querySelectorAll('yt-lockup-view-model'),best=null,bestId='',clicked=0,firstClick=null;"
-            "for(var i=0;i<ls.length;i++){var e=ls[i],as=e.querySelectorAll('a[href]'),id='';"
-            "for(var j=0;j<as.length;j++){var m=(as[j].getAttribute('href')||'').match(/[?&]v=([A-Za-z0-9_-]{11})/);"
-            "if(m){id=m[1];break;}}"
-            "if(!id)continue;var b=e.getBoundingClientRect();if(b.width<200||b.height<120)continue;"
+            "(function(){var ls=document.querySelectorAll('yt-lockup-view-model'),best=null,n=0,has=0;"
+            "for(var i=0;i<ls.length;i++){var e=ls[i],as=e.querySelectorAll('a[href]'),id='',href='';"
+            "for(var j=0;j<as.length;j++){var h=as[j].getAttribute('href')||'';"
+            "var m=h.match(/[?&]v=([A-Za-z0-9_-]{11})/);if(m){id=m[1];href=h;break;}}"
+            "if(!id)continue;n++;has=1;"
+            "var b=e.getBoundingClientRect();if(b.width<200||b.height<100)continue;"
             "var cx=Math.round(b.left+b.width/2),cy=Math.round(b.top+b.height/2);"
-            "if(!firstClick)firstClick=as[0];"
-            "if(cy<120||cy>1050||cx<40||cx>1900)continue;"
-            "var h=document.elementFromPoint(cx,cy);"
-            "if(!h||!(h===e||e.contains(h)||(h.contains&&h.contains(e))))continue;"
-            "if(!best||cy<best.cy||(cy===best.cy&&cx<best.cx)){best={x:cx,y:cy,cx:cx,cy:cy};bestId=id;}}"
-            "if(best)return JSON.stringify({id:bestId,x:best.x,y:best.y});"
-            "if(firstClick){try{firstClick.click();return JSON.stringify({id:bestId,clicked:1});}catch(e){}}"
-            "return '';})()",2500);
-        if(!r) continue;
-        const char *pi=strstr(r,"\"id\":\"");
-        char gid[16]={0};
-        if(pi){ const char *q=pi+6; int n=0; while(q[n] && q[n]!='\"' && n<15){ gid[n]=q[n]; n++; } gid[n]=0; }
-        int clicked = strstr(r,"clicked")!=NULL;
+            "var sc=(href.indexOf('list=')>=0)?1:0;"
+            "var on=(cy>=120&&cy<=1050&&cx>=40&&cx<=1900);"
+            "if(on){var el=document.elementFromPoint(cx,cy);"
+            "if(!el||!(el===e||e.contains(el)||(el.contains&&el.contains(e))))on=false;}"
+            "if(on&&(!best||sc<best.sc||(sc===best.sc&&cy<best.cy)))best={x:cx,y:cy,id:id,sc:sc};}"
+            "if(best)return JSON.stringify({x:best.x,y:best.y,id:best.id});"
+            "return JSON.stringify({n:n,has:has});})()",2500);
+        if(!r){
+            if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] hasil: eval gagal (percobaan %d)\n", i+1);
+            continue;
+        }
         const char *px=strstr(r,"\"x\":"); const char *py=strstr(r,"\"y\":");
+        char gid[16]={0};
+        const char *pi=strstr(r,"\"id\":\"");
+        if(pi){ const char *q=pi+6; int n=0; while(q[n] && q[n]!='"' && n<15){ gid[n]=q[n]; n++; } gid[n]=0; }
         int x=0,y=0;
         if(px&&py){ x=atoi(px+4); y=atoi(py+4); }
+        if(strstr(r,"\"has\":1")) saw=1;
         free(r);
-        if(gid[0]) snprintf(outid,cap,"%s",gid);
         if(x>0&&y>0){
-            fprintf(stderr,"[tvplay] upload target tidak ada di hasil -> putar hasil teratas (%s) di (%d,%d)\n", gid, x, y);
+            if(gid[0]) snprintf(outid,cap,"%s",gid);
+            fprintf(stderr,"[tvplay] klik hasil pencarian teratas (%s) di (%d,%d)\n", gid, x, y);
             g_tap_site="hasil-teratas"; cdp_tap(fd,x,y);
+            snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",gid);
             return 0;
         }
-        if(clicked && gid[0]) return 1;   /* diklik lewat JS */
+    }
+    /* hasil terlihat tapi tidak ada yang bisa diketuk (di luar layar):
+       klik anchor video pertama lewat JS (navigasi internal) */
+    if(saw){
+        char *cr=eval_value(fd,
+            "(function(){var es=document.querySelectorAll('yt-lockup-view-model a[href]');"
+            "for(var i=0;i<es.length;i++){var h=es[i].getAttribute('href')||'';"
+            "var m=h.match(/[?&]v=([A-Za-z0-9_-]{11})/);if(!m)continue;"
+            "if(h.indexOf('list=')>=0)continue;"
+            "try{es[i].click();}catch(e){continue;}"
+            "return JSON.stringify({id:m[1]});}return '';})()",2500);
+        if(cr){
+            const char *pi=strstr(cr,"\"id\":\"");
+            char gid[16]={0};
+            if(pi){ const char *q=pi+6; int n=0; while(q[n]&&q[n]!='"'&&n<15){gid[n]=q[n];n++;} gid[n]=0; }
+            free(cr);
+            if(gid[0]){
+                snprintf(outid,cap,"%s",gid);
+                fprintf(stderr,"[tvplay] klik hasil teratas lewat JS (%s)\n", gid);
+                snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",gid);
+                return 1;
+            }
+        }
     }
     return -1;
 }
@@ -2430,24 +2414,16 @@ static int open_watch_search(int fd, const char *id, const char *query){
             sleep_ms(500);
             continue;
         }
-        int r=kb_type_scan(fd,query,id,45);
-        if(r<0){ sleep_ms(400); continue; }
-        if(r==0 && wait_watch_target(fd,id)==0) return 0;
+        if(kb_type_scan(fd,query,id,45)<0){ sleep_ms(400); continue; }
         if(submit_search(fd,query)!=0){
             if(getenv("TVPLAY_DEBUG")) fprintf(stderr,"[tvplay] pencarian: gagal menjalankan pencarian\n");
             continue;
         }
-        int p=pick_result_lockup(fd,id,14,300);
-        if(p>=0 && wait_watch_target(fd,id)==0){
-            fprintf(stderr,"[tvplay] watch dibuka via hasil pencarian (tanpa reload, tanpa splash)\n");
-            return 0;
-        }
-        /* upload dengan id persis tidak ada di daftar hasil: pakai hasil
-           teratas (lagu yang sama, upload lain) supaya tetap diputar */
+        /* tidak ada patokan videoId: putar hasil teratas */
         char gotid[16]={0};
-        if(pick_result_any(fd,3,300,gotid,sizeof(gotid))>=0 && wait_watch_any(fd)==0){
+        if(pick_result_any(fd,10,300,gotid,sizeof(gotid))>=0 && wait_watch_any(fd)==0){
             if(gotid[0]) snprintf(g_last_open_vid,sizeof(g_last_open_vid),"%s",gotid);
-            fprintf(stderr,"[tvplay] watch dibuka via hasil teratas (%s, tanpa reload)\n", gotid);
+            fprintf(stderr,"[tvplay] watch dibuka via hasil pencarian teratas (%s, tanpa reload)\n", gotid);
             return 0;
         }
         if(getenv("TVPLAY_DEBUG")){
