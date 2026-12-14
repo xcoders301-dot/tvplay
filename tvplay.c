@@ -1280,7 +1280,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
             if(s.t-tb>0.15 && s.paused==0 && !strcmp(s.vid,id)){ delta=s.t-tb; good=1; }
         }
         /* relaunch hanya last resort: video benar-benar tidak sehat */
-        if(!good && (s.paused!=0 || s.rs<=1 || s.dur<60.0 || !strcmp(s.vid,id)!=0)){
+        if(!good && (s.paused!=0 || s.rs<=1 || s.dur<60.0 || strcmp(s.vid,id)!=0)){
             fprintf(stderr,"[tvplay] navigasi murah gagal -> relaunch (last resort)\n");
             if(recover_foreground(&fd,portp,id,pos0)==0){
                 double tb=s.t; sleep_ms(600); read_state(fd,&s); delta=s.t-tb;
