@@ -1242,12 +1242,17 @@ static int go_home(int fd){
     return -1;
 }
 
+/* Teks pencarian asli (kalau input user berupa judul, bukan id/url).
+   Dipakai jalur UI pencarian: video baru tidak perlu reload halaman. */
+static const char *g_query_text = NULL;
+
 static int cmd_play(int *fdp, int *portp, const char *query){
     int fd=*fdp;
     fprintf(stderr,"[tvplay] resolve: %s\n", query);
     char *id = resolve_query_to_id(query);
     if(!id){ fprintf(stderr,"error: tidak bisa menemukan videoId untuk query '%s'\n", query); return 2; }
     fprintf(stderr,"[tvplay] videoId: %s\n", id);
+    g_query_text = query;   /* hanya dipakai jalur pencarian; id/url ditolak di dalam */
 
     /* jika cold start menampilkan pemilih profil, pilih dulu agar tidak ada double-picker */
     if(picker_visible_cdp(fd)){
@@ -1795,23 +1800,14 @@ static int load_at(int fd, const char *id, double pos){
    ke #/), dan loadVideoById saat UI di beranda hanya memutar audio tanpa video.
    Jalan murah yang terbukti: reload dokumen dengan URL #/watch?v=<id> (app
    TizenBrew TIDAK di-restart), lalu panggil loadVideoById. */
-/* Buka halaman watch TANPA reload halaman: mulai video di beranda (kartu
-   preview), lalu klik kartu itu -> aplikasi melakukan navigasi internal ke
-   halaman watch. Tanpa splash YouTube, dan layer video langsung terpasang
-   (tidak ada layar hitam). */
-static int open_watch_native(int fd, const char *id, double pos, int quick){
-    (void)pos;
-    /* Cari kartu (tile) di beranda yang benar-benar berisi video target: thumbnail
-       kartu memuat videoId target (i.ytimg.com/vi/<id>/...). JANGAN memakai
-       'ytlr-playback-preview' generik: elemen itu bisa berupa kartu Mix/playlist
-       yang terikat ke video lain, sehingga klik membuka video yang salah. */
+
+/* Cari tile yang thumbnail-nya memuat videoId target; hanya tile yang benar-benar
+   berada di dalam layar (hindari klik koordinat di luar 1920x1080). */
+static int find_target_tile(int fd, const char *id, int tries, int delay_ms, int *xp, int *yp){
     int x=0,y=0;
-    /* quick: beranda sudah ter-render (baru kembali dari halaman watch) -> kartu
-       sudah ada sejak awal, tidak perlu menunggu feed lambat (cold start). */
-    int maxtry = quick ? 6 : 18;
-    for(int i=0;i<maxtry && !(x>0 && y>0);i++){
-        if(i) sleep_ms(250);
-        char cexpr[1400];
+    for(int i=0;i<tries && !(x>0 && y>0);i++){
+        if(i) sleep_ms(delay_ms);
+        char cexpr[1700];
         snprintf(cexpr,sizeof(cexpr),
             "(function(){var id='%s';var all=document.getElementsByTagName('*');var best=null;"
             "for(var i=0;i<all.length;i++){var e=all[i],hay='';"
@@ -1819,9 +1815,10 @@ static int open_watch_native(int fd, const char *id, double pos, int quick){
             "else{var st=e.getAttribute&&e.getAttribute('style');if(st)hay=st;}"
             "if(hay.indexOf(id)<0)continue;"
             "var p=e;for(var d=0;d<6&&p;d++,p=p.parentElement){var r=p.getBoundingClientRect();"
-            "if(r.width>=320&&r.height>=180&&r.width<=1200&&r.height<=800&&r.top>-20&&r.top<950){"
+            "if(r.width>=320&&r.height>=180&&r.width<=1200&&r.height<=800"
+            "&&r.top>-20&&r.top<950&&r.left>-20&&r.left+r.width<=1940){"
             "var a=r.width*r.height;"
-            "if(!best||a<best.a)best={x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),w:Math.round(r.width),h:Math.round(r.height),a:a};"
+            "if(!best||a<best.a)best={x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)};"
             "break;}}}"
             "return best?JSON.stringify(best):'';})()", id);
         char *c=eval_value(fd,cexpr,1500);
@@ -1832,16 +1829,159 @@ static int open_watch_native(int fd, const char *id, double pos, int quick){
             free(c);
         }
     }
-    if(x<=0 || y<=0) return -2;
+    if(x<=0||y<=0) return -1;
+    *xp=x; *yp=y; return 0;
+}
+
+/* Buka halaman watch TANPA reload halaman: klik tile di layar (beranda/hasil
+   pencarian) yang thumbnail-nya memuat videoId target -> aplikasi melakukan
+   navigasi internal ke halaman watch. Tanpa splash, layer video langsung
+   terpasang (tidak ada layar hitam). */
+static int open_watch_native(int fd, const char *id, double pos, int quick){
+    (void)pos;
+    int x=0,y=0;
+    /* quick: beranda sudah ter-render (baru kembali dari halaman watch) -> tile
+       sudah ada sejak awal, tidak perlu menunggu feed lambat (cold start). */
+    if(find_target_tile(fd,id,quick?6:18,250,&x,&y)!=0) return -2;
 
     fprintf(stderr,"[tvplay] klik kartu video target (%d,%d) -> navigasi watch tanpa reload\n", x, y);
     cdp_tap(fd,x,y);
-    for(int i=0;i<10;i++){
+    for(int i=0;i<12;i++){
         sleep_ms(200);
         pstate s; memset(&s,0,sizeof(s));
         if(read_state(fd,&s)==0 && watch_visible(&s) && !strcmp(s.vid,id)) return 0;
     }
     return -3;
+}
+
+/* ---- jalur UI pencarian (tetap tanpa reload halaman) ----
+   Halaman hasil TIDAK me-refresh kalau hanya hash yang diubah (instance halaman
+   di-cache), jadi pencarian harus benar-benar diketik lalu Enter. */
+static int elem_center(int fd, const char *sel, int *xp, int *yp){
+    char expr[512];
+    snprintf(expr,sizeof(expr),
+        "(function(){var e=document.querySelector('%s');if(!e)return '';"
+        "var b=e.getBoundingClientRect();if(b.width<=0||b.height<=0)return '';"
+        "return JSON.stringify({x:Math.round(b.left+b.width/2),y:Math.round(b.top+b.height/2)});})()", sel);
+    char *r=eval_value(fd,expr,1500);
+    if(!r) return -1;
+    int ok=-1, x=0, y=0;
+    const char *px=strstr(r,"\"x\":"); const char *py=strstr(r,"\"y\":");
+    if(px) x=atoi(px+4);
+    if(py) y=atoi(py+4);
+    if(x>0&&y>0){ *xp=x; *yp=y; ok=0; }
+    free(r);
+    return ok;
+}
+
+static void send_key(int fd, int code, const char *key, const char *text){
+    char p[300];
+    if(text && *text){
+        snprintf(p,sizeof(p),
+            "{\"type\":\"keyDown\",\"windowsVirtualKeyCode\":%d,\"nativeVirtualKeyCode\":%d,"
+            "\"key\":\"%s\",\"code\":\"%s\",\"text\":\"%s\",\"unmodifiedText\":\"%s\"}",
+            code,code,key,key,text,text);
+    } else {
+        snprintf(p,sizeof(p),
+            "{\"type\":\"rawKeyDown\",\"windowsVirtualKeyCode\":%d,\"nativeVirtualKeyCode\":%d,"
+            "\"key\":\"%s\",\"code\":\"%s\"}", code,code,key,key);
+    }
+    char *r=cdp_call(fd,"Input.dispatchKeyEvent",p,2500); if(r) free(r);
+    snprintf(p,sizeof(p),
+        "{\"type\":\"keyUp\",\"windowsVirtualKeyCode\":%d,\"nativeVirtualKeyCode\":%d,"
+        "\"key\":\"%s\",\"code\":\"%s\"}", code,code,key,key);
+    r=cdp_call(fd,"Input.dispatchKeyEvent",p,2500); if(r) free(r);
+}
+
+/* panjang teks di kotak pencarian (placeholder diabaikan) */
+static int searchbox_len(int fd){
+    char *r=eval_value(fd,
+        "(function(){var e=document.querySelector('ytlr-search-text-box');if(!e)return '-1';"
+        "var t=(e.innerText||e.textContent||'').replace(/\\s+/g,' ').trim();"
+        "if(t==='Penelusuran'||t==='Search')t='';return String(t.length);})()",1500);
+    if(!r) return -1;
+    int n=atoi(r); free(r); return n;
+}
+
+static int typed_len(const char *q){
+    int n=0;
+    for(const char *p=q; *p; p++){
+        char c=*p;
+        if((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c==' ') n++;
+    }
+    return n;
+}
+
+/* ketik teks ke kotak pencarian; hanya karakter aman (huruf/angka/spasi) */
+static void type_query(int fd, const char *q){
+    for(const char *p=q; *p; p++){
+        char c=*p, k[2]={c,0};
+        int code=0;
+        if(c>='a'&&c<='z') code='A'+(c-'a');
+        else if(c>='A'&&c<='Z') code=c;
+        else if(c>='0'&&c<='9') code=c;
+        else if(c==' ') code=32;
+        else continue;                 /* tanda baca dilewati */
+        send_key(fd,code,k,c==' '?" ":k);
+        sleep_ms(120);
+    }
+}
+
+static void clear_searchbox(int fd){
+    for(int i=0;i<12;i++){
+        int n=searchbox_len(fd);
+        if(n<=0) return;
+        send_key(fd,8,"Backspace",NULL);
+        sleep_ms(90);
+    }
+}
+
+/* Buka video lewat halaman pencarian YouTube TV: tanpa reload halaman, tanpa
+   splash, dan layer video langsung terpasang. Butuh teks query asli. */
+static int open_watch_search(int fd, const char *id, const char *query){
+    if(!query || !*query) return -1;
+    if(looks_like_video_id(query)) return -1;
+    char *urlid=extract_video_id_from_url(query);
+    if(urlid){ free(urlid); return -1; }
+    int want=typed_len(query);
+    if(want<=0) return -1;
+
+    pstate s; memset(&s,0,sizeof(s));
+    if(read_state(fd,&s)!=0) return -1;
+    if(watch_visible(&s)) return -1;
+
+    if(!strstr(s.hash,"#/search")){
+        int bx=0,by=0;
+        if(elem_center(fd,"ytlr-search-text-box",&bx,&by)!=0) return -1;
+        cdp_tap(fd,bx,by);
+        int ok=0;
+        for(int i=0;i<12;i++){
+            sleep_ms(250);
+            memset(&s,0,sizeof(s));
+            if(read_state(fd,&s)==0 && strstr(s.hash,"search")){ ok=1; break; }
+        }
+        if(!ok) return -1;
+        sleep_ms(200);
+    }
+    clear_searchbox(fd);
+    type_query(fd,query);
+    if(searchbox_len(fd)!=want){
+        fprintf(stderr,"[tvplay] pencarian: teks tidak utuh, ulangi ketik\n");
+        clear_searchbox(fd);
+        type_query(fd,query);
+        if(searchbox_len(fd)!=want) return -1;
+    }
+    send_key(fd,13,"Enter","\\r");
+    int x=0,y=0;
+    if(find_target_tile(fd,id,20,250,&x,&y)!=0) return -1;
+    fprintf(stderr,"[tvplay] klik hasil pencarian (%d,%d) -> navigasi watch tanpa reload\n", x, y);
+    cdp_tap(fd,x,y);
+    for(int i=0;i<12;i++){
+        sleep_ms(200);
+        memset(&s,0,sizeof(s));
+        if(read_state(fd,&s)==0 && watch_visible(&s) && !strcmp(s.vid,id)) return 0;
+    }
+    return -1;
 }
 
 static int open_watch(int fd, const char *id, double pos, int quick){
@@ -1852,6 +1992,11 @@ static int open_watch(int fd, const char *id, double pos, int quick){
     g_last_open_reload=0;
     if(open_watch_native(fd,id,pos,quick)==0){
         fprintf(stderr,"[tvplay] halaman watch dibuka via kartu video target (tanpa reload, tanpa splash)\n");
+        return 0;
+    }
+    /* jalur kedua: halaman pencarian (tetap tanpa reload -> tanpa splash/black) */
+    if(g_query_text && open_watch_search(fd,id,g_query_text)==0){
+        fprintf(stderr,"[tvplay] halaman watch dibuka via hasil pencarian (tanpa reload, tanpa splash)\n");
         return 0;
     }
     g_last_open_reload=1;
