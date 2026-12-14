@@ -763,6 +763,7 @@ static int get_status(int fd, char *vid, size_t vidsz, double *t, double *dur, i
 static int recover_reload(int fd, const char *id);   /* fwd: dipakai cmd_play */
 static int try_confirm_play(int fd);                  /* fwd: dialog "Ya, putar" */
 static int recover_foreground(int *fdp, int *portp, const char *id, double pos);
+static int load_at(int fd, const char *id, double pos);   /* fwd: load tanpa relaunch */
 
 static char *read_token(void){
     FILE *f=fopen(TOKEN_PATH,"r"); if(!f) return NULL;
