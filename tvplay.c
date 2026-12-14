@@ -2621,17 +2621,35 @@ static void send_arrow_key(int fd, const char *key, const char *code, int vk){
 }
 
 static void pick_reset_scroll(int fd){
-    /* Reset shelf scroll agar urutan hasil konsisten (menghindari index meleset saat shelf sudah tergeser). */
+    /* Reset horizontal shelf scroll agar urutan/index konsisten.
+       Jangan blur/reset scrollTop (bikin fokus hilang & halaman loncat/scroll liar). */
     (void)eval_value(fd,
         "(function(){try{"
-        "var ae=document.activeElement; if(ae && ae.blur) ae.blur();"
-        "var sels=['ytlr-search-shelf-renderer','#contents','.ytHorizontalListViewModelItems','ytlr-shelf-renderer'];"
+        "var sels=['ytlr-search-shelf-renderer','#contents','.ytHorizontalListViewModelItems','ytlr-shelf-renderer','yt-horizontal-list-renderer'];"
         "for(var si=0;si<sels.length;si++){var c=document.querySelectorAll(sels[si]);"
-        " for(var i=0;i<c.length;i++){var e=c[i]; if(e.scrollLeft>0) e.scrollLeft=0; if(e.scrollTop>0) e.scrollTop=0;}}"
-        "window.scrollTo(0,0); document.documentElement.scrollTop=0; document.body.scrollTop=0;"
+        " for(var i=0;i<c.length;i++){var e=c[i]; if(e.scrollLeft>0) e.scrollLeft=0; }}"
+        "var sc=document.querySelectorAll('[style*=\"overflow\"]');"
+        "for(var i=0;i<sc.length && i<80;i++){ if(sc[i].scrollLeft>0) sc[i].scrollLeft=0; }"
         "return 'ok';}catch(e){return 'err';}})()",
         2500);
-    usleep(180000);
+    usleep(120000);
+}
+
+static void pick_scroll_into_view(int fd, int want){
+    /* Scroll minimum agar target terlihat; hindari ArrowDown (menyebabkan scroll liar). */
+    char expr[1700];
+    snprintf(expr,sizeof(expr),
+        "(function(){var want=%d;"
+        "var sel='yt-lockup-view-model,ytlr-shorts-lockup-view-model,shorts-lockup-view-model,ytm-shorts-lockup-view-model';"
+        "var ls=document.querySelectorAll(sel); var items=[];"
+        "for(var i=0;i<ls.length;i++){var e=ls[i],b=e.getBoundingClientRect(); if(b.width<120||b.height<120)continue;"
+        "items.push({e:e,top:Math.round(b.top),left:Math.round(b.left)});}"
+        "items.sort(function(a,b){var ra=Math.round(a.top/80),rb=Math.round(b.top/80); if(ra!==rb) return ra-rb; return a.left-b.left;});"
+        "if(!items.length) return 'none'; var idx=Math.min(want,items.length)-1; var t=items[idx].e;"
+        "try{t.scrollIntoView({block:'nearest',inline:'nearest'});}catch(_){try{t.scrollIntoView(false);}catch(__){}}"
+        "return 'ok';})()", want);
+    char *r=eval_value(fd,expr,2500); if(r) free(r);
+    usleep(280000);
 }
 
 static int pick_read_layout(int fd, int want, int *n, int *idx, int *tr, int *tc, int *fi, int *fr, int *fc, int *vis, int *tx, int *ty){
@@ -2702,39 +2720,44 @@ static int pick_result_any(int fd, int tries, int delay_ms, char *outid, size_t 
             return 0;
         }
 
-        /* target offscreen: navigasi spatial zylon.
-           Prioritas: kalau posisi fokus diketahui, gerak relatif.
-           Jangan normalisasi pakai ArrowUp buta (bisa keluar ke tab/filter). */
-        if(fi<=0){
-            send_arrow_key(fd,"ArrowDown","ArrowDown",40); sleep_ms(180);
-            pick_read_layout(fd,pick_index,&n,&idx,&tr,&tc,&fi,&fr,&fc,&vis,&tx,&ty);
-            if(fi<=0){
-                send_arrow_key(fd,"ArrowLeft","ArrowLeft",37); sleep_ms(120);
-                pick_read_layout(fd,pick_index,&n,&idx,&tr,&tc,&fi,&fr,&fc,&vis,&tx,&ty);
+        /* target offscreen: scrollIntoView lalu klik koordinat (hindari ArrowDown/Up yang bikin scroll liar) */
+        pick_scroll_into_view(fd, pick_index);
+        if(pick_read_layout(fd,pick_index,&n,&idx,&tr,&tc,&fi,&fr,&fc,&vis,&tx,&ty)==0 && n>0){
+            if(vis && tx>0 && ty>0){
+                fprintf(stderr,"[tvplay] scroll+klik kartu hasil #%d/%d di (%d,%d)\n", idx, n, tx, ty);
+                g_tap_site="hasil"; cdp_tap(fd,tx,ty);
+                return 0;
             }
-            if(fi<=0){
-                send_arrow_key(fd,"ArrowDown","ArrowDown",40); sleep_ms(180);
-                pick_read_layout(fd,pick_index,&n,&idx,&tr,&tc,&fi,&fr,&fc,&vis,&tx,&ty);
+        }
+        /* fallback: PageDown terbatas (tanpa fokus Arrow) */
+        for(int pg=0; pg<3; pg++){
+            send_arrow_key(fd,"PageDown","PageDown",34); sleep_ms(260);
+            if(pick_read_layout(fd,pick_index,&n,&idx,&tr,&tc,&fi,&fr,&fc,&vis,&tx,&ty)==0 && n>0 && vis && tx>0 && ty>0){
+                fprintf(stderr,"[tvplay] pageDown+klik kartu hasil #%d/%d di (%d,%d)\n", idx, n, tx, ty);
+                g_tap_site="hasil"; cdp_tap(fd,tx,ty);
+                return 0;
             }
         }
 
-        /* kalau fokus masih tak terdeteksi, jangan nebak-nebak kirim Enter */
+        /* fallback terakhir: navigasi spatial (hanya bila masih perlu) */
+        if(fi<=0){
+            send_arrow_key(fd,"ArrowDown","ArrowDown",40); sleep_ms(180);
+            pick_read_layout(fd,pick_index,&n,&idx,&tr,&tc,&fi,&fr,&fc,&vis,&tx,&ty);
+        }
         if(fi<=0){
             fprintf(stderr,"[tvplay] fokus hasil tidak terdeteksi, batalkan pick #%d\n", pick_index);
             return -1;
         }
-
         {
             int dr = tr - fr;
-            if(dr>0){ for(int k=0;k<dr && k<10;k++){ send_arrow_key(fd,"ArrowDown","ArrowDown",40); sleep_ms(180); } }
-            else if(dr<0){ for(int k=0;k<-dr && k<6;k++){ send_arrow_key(fd,"ArrowUp","ArrowUp",38); sleep_ms(150); } }
+            if(dr>0){ for(int k=0;k<dr && k<6;k++){ send_arrow_key(fd,"ArrowDown","ArrowDown",40); sleep_ms(180); } }
+            else if(dr<0){ for(int k=0;k<-dr && k<4;k++){ send_arrow_key(fd,"ArrowUp","ArrowUp",38); sleep_ms(150); } }
             pick_read_layout(fd,pick_index,&n,&idx,&tr,&tc,&fi,&fr,&fc,&vis,&tx,&ty);
             if(fi>0){
                 int dc = tc - fc;
                 if(dc>0){ for(int k=0;k<dc && k<12;k++){ send_arrow_key(fd,"ArrowRight","ArrowRight",39); sleep_ms(180); } }
                 else if(dc<0){ for(int k=0;k<-dc && k<12;k++){ send_arrow_key(fd,"ArrowLeft","ArrowLeft",37); sleep_ms(150); } }
             } else {
-                /* kehilangan fokus setelah pindah row: ke kiri lalu kanan ke kolom target */
                 for(int k=0;k<12;k++){ send_arrow_key(fd,"ArrowLeft","ArrowLeft",37); sleep_ms(80); }
                 for(int k=0;k<tc && k<12;k++){ send_arrow_key(fd,"ArrowRight","ArrowRight",39); sleep_ms(180); }
             }
