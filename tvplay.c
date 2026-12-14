@@ -2075,7 +2075,18 @@ static int ensure_search_open(int fd){
     }
     for(int attempt=0; attempt<3; attempt++){
         int bx=0,by=0;
-        if(elem_center(fd,"ytlr-search-text-box",&bx,&by)!=0) return -1;
+        /* beranda baru kembali dari watch kadang belum merender kotak telusur:
+           tunggu sampai kotaknya ada, jangan langsung menyerah (dulu -> reload) */
+        for(int w=0; w<20; w++){
+            if(elem_center(fd,"ytlr-search-text-box",&bx,&by)==0) break;
+            sleep_ms(150);
+        }
+        if(bx<=0 || by<=0){
+            if(getenv("TVPLAY_DEBUG"))
+                fprintf(stderr,"[tvplay] kotak telusur belum ada (percobaan %d)\n", attempt+1);
+            sleep_ms(400);
+            continue;
+        }
         cdp_tap(fd,bx,by);
         for(int i=0;i<16;i++){
             sleep_ms(120);
