@@ -813,7 +813,7 @@ static int recover_reload(int fd, const char *id);   /* fwd: dipakai cmd_play */
 static int try_confirm_play(int fd);                  /* fwd: dialog "Ya, putar" */
 static int recover_foreground(int *fdp, int *portp, const char *id, double pos);
 static int load_at(int fd, const char *id, double pos);   /* fwd: load tanpa relaunch */
-static int open_watch(int fd, const char *id, double pos); /* fwd: buka halaman watch via reload */
+static int open_watch(int fd, const char *id, double pos, int quick); /* fwd: buka halaman watch via reload */
 
 static char *read_token(void){
     FILE *f=fopen(TOKEN_PATH,"r"); if(!f) return NULL;
@@ -1259,12 +1259,13 @@ static int cmd_play(int *fdp, int *portp, const char *query){
     /* Bila halaman watch sedang memutar video LAIN, judul/channel/views di layar
        masih milik video itu (watch page di-render dari data route, bukan dari
        player). `loadVideoById` saja tidak memperbaruinya -> metadata tidak sinkron.
-       Solusi: kembali ke beranda dulu, lalu navigasi watch yang sesungguhnya
-       (klik kartu preview) supaya metadata di-render untuk video target. */
+       Solusi: kembali ke beranda lalu muat ulang route watch untuk video target
+       (kartu video target bila ada di beranda; kalau tidak, reload ber-hash). */
     pstate s0; memset(&s0,0,sizeof(s0));
-    int pre_opened=0;
+    int pre_opened=0, from_watch=0;
     if(read_state(fd,&s0)==0 && on_watch(&s0) && strcmp(s0.vid,id)!=0){
         fprintf(stderr,"[tvplay] halaman watch memutar video lain (%s) -> judul/metadata tidak sinkron, ulang navigasi dari beranda\n", s0.vid);
+        from_watch=1;
         if(go_home(fd)==0) fprintf(stderr,"[tvplay] beranda tercapai\n");
     }
 
@@ -1275,7 +1276,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
         /* posisi lama hanya dipakai kalau video yang diminta SAMA (resume);
            video berbeda harus mulai dari 0, bukan dari menit video sebelumnya */
         double p0=(!strcmp(s0.vid,id) && s0.dur>1.0 && s0.t>1.0)? s0.t : 0.0;
-        if(open_watch(fd,id,p0)==0) pre_opened=1;
+        if(open_watch(fd,id,p0,from_watch)==0) pre_opened=1;
     }
 
     char expr[1024];
@@ -1383,7 +1384,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
             fprintf(stderr,"[tvplay] buka halaman watch (percobaan %d, hash=%s wt=%d)\n",
                 attempt+1, s.hash[0]?s.hash:"?", s.wt);
             recovered=1;
-            if(open_watch(fd,id,pos0)!=0) continue;
+            if(open_watch(fd,id,pos0,0)!=0) continue;
             double tb=s.t;
             for(int i=0;i<12;i++){
                 sleep_ms(350);
@@ -1798,14 +1799,17 @@ static int load_at(int fd, const char *id, double pos){
    preview), lalu klik kartu itu -> aplikasi melakukan navigasi internal ke
    halaman watch. Tanpa splash YouTube, dan layer video langsung terpasang
    (tidak ada layar hitam). */
-static int open_watch_native(int fd, const char *id, double pos){
+static int open_watch_native(int fd, const char *id, double pos, int quick){
     (void)pos;
     /* Cari kartu (tile) di beranda yang benar-benar berisi video target: thumbnail
        kartu memuat videoId target (i.ytimg.com/vi/<id>/...). JANGAN memakai
        'ytlr-playback-preview' generik: elemen itu bisa berupa kartu Mix/playlist
        yang terikat ke video lain, sehingga klik membuka video yang salah. */
     int x=0,y=0;
-    for(int i=0;i<18 && !(x>0 && y>0);i++){
+    /* quick: beranda sudah ter-render (baru kembali dari halaman watch) -> kartu
+       sudah ada sejak awal, tidak perlu menunggu feed lambat (cold start). */
+    int maxtry = quick ? 6 : 18;
+    for(int i=0;i<maxtry && !(x>0 && y>0);i++){
         if(i) sleep_ms(250);
         char cexpr[1400];
         snprintf(cexpr,sizeof(cexpr),
@@ -1840,13 +1844,13 @@ static int open_watch_native(int fd, const char *id, double pos){
     return -3;
 }
 
-static int open_watch(int fd, const char *id, double pos){
+static int open_watch(int fd, const char *id, double pos, int quick){
     char expr[512];
     snprintf(expr,sizeof(expr),
         "(function(){try{history.replaceState(null,'','#/watch?v=%s');location.reload();return 'reload';}"
         "catch(e){return String(e);}})()", id);
     g_last_open_reload=0;
-    if(open_watch_native(fd,id,pos)==0){
+    if(open_watch_native(fd,id,pos,quick)==0){
         fprintf(stderr,"[tvplay] halaman watch dibuka via kartu video target (tanpa reload, tanpa splash)\n");
         return 0;
     }
