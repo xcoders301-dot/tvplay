@@ -1252,10 +1252,15 @@ static int cmd_play(int *fdp, int *portp, const char *query){
        Satu-satunya perbaikan yang terbukti: kill + launch ulang (cold start). */
     if(ok && !getenv("TVPLAY_NOFRONT")){
         long f1=s.frames; double f_t=s.t;
-        sleep_ms(500);
+        sleep_ms(900);
         pstate s2; memset(&s2,0,sizeof(s2));
-        if(read_state(fd,&s2)==0 && s2.t-f_t>0.15 && f1>=0 && s2.frames>=0 && s2.frames<=f1){
-            fprintf(stderr,"[tvplay] t maju tapi frame video diam (%ld->%ld) -> video tidak tampil\n", f1, s2.frames);
+        double dt2=0, rate2=-1;
+        if(read_state(fd,&s2)==0){
+            dt2=s2.t-f_t;
+            if(f1>=0 && s2.frames>=0 && dt2>0.3) rate2=(double)(s2.frames-f1)/dt2;
+        }
+        if(rate2>=0 && rate2<10.0){
+            fprintf(stderr,"[tvplay] t maju tapi laju frame rendah (%.1f fps, %ld->%ld) -> video tidak tampil\n", rate2, f1, s2.frames);
             if(recover_foreground(&fd,portp,id,s2.t)==0){
                 pstate s3; memset(&s3,0,sizeof(s3));
                 double prev=-1, d2=0; int good2=0;
@@ -1403,7 +1408,29 @@ static int recover_foreground(int *fdp, int *portp, const char *id, double pos){
     free(lr);
     if(!lrc) return -1;
     if(try_confirm_play(*fdp)) sleep_ms(500);
-    if(picker_visible_cdp(*fdp)){ try_select_profile(*fdp); sleep_ms(600); }
+
+    /* profil bisa muncul terlambat setelah load (cold start): pilih lalu muat ulang */
+    int settled=0;
+    for(int i=0;i<14;i++){
+        sleep_ms(350);
+        if(picker_visible_cdp(*fdp)){
+            fprintf(stderr,"[tvplay] pemilih profil muncul, pilih profil\n");
+            try_select_profile(*fdp);
+            sleep_ms(900);
+            char *r2=eval_value(*fdp,expr,4000); if(r2) free(r2);
+            if(try_confirm_play(*fdp)) sleep_ms(500);
+            continue;
+        }
+        pstate chk; memset(&chk,0,sizeof(chk));
+        if(read_state(*fdp,&chk)==0){
+            if(chk.vid[0] && chk.dur>1.0 && (chk.t>0.2 || chk.rs>=2)){ settled=1; break; }
+            if((i%4)==3){
+                char *r3=eval_value(*fdp,expr,4000); if(r3) free(r3);
+                if(try_confirm_play(*fdp)) sleep_ms(500);
+            }
+        }
+    }
+    if(!settled) fprintf(stderr,"[tvplay] peringatan: video belum terkonfirmasi setelah restore\n");
     apply_loop(*fdp, OPT_LOOP);
     fprintf(stderr,"[tvplay] app di depan, video dipulihkan (%s)\n", id);
     return 0;
@@ -1458,10 +1485,15 @@ static int cmd_ensure(int *fdp){
 
     if(delta>0.15 && !getenv("TVPLAY_NOFRONT") && s.vid[0]){
         long f1=s.frames; double f_t=s.t;
-        sleep_ms(500);
+        sleep_ms(900);
         pstate s2; memset(&s2,0,sizeof(s2));
-        if(read_state(fd,&s2)==0 && s2.t-f_t>0.15 && f1>=0 && s2.frames>=0 && s2.frames<=f1){
-            fprintf(stderr,"[tvplay] t maju tapi frame video diam (%ld->%ld) -> restart ke depan\n", f1, s2.frames);
+        double dt2=0, rate2=-1;
+        if(read_state(fd,&s2)==0){
+            dt2=s2.t-f_t;
+            if(f1>=0 && s2.frames>=0 && dt2>0.3) rate2=(double)(s2.frames-f1)/dt2;
+        }
+        if(rate2>=0 && rate2<10.0){
+            fprintf(stderr,"[tvplay] t maju tapi laju frame rendah (%.1f fps, %ld->%ld) -> restart ke depan\n", rate2, f1, s2.frames);
             if(recover_foreground(&fd,&port,s2.vid,s2.t)==0){
                 double tb=s2.t; sleep_ms(500); read_state(fd,&s); delta=s.t-tb;
             }
