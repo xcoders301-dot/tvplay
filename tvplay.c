@@ -1023,19 +1023,23 @@ static int read_state(int fd, pstate *s){
         "var o={vid:'',t:0,dur:0,paused:null,title:'',vis:(document.visibilityState||''),rs:-1,loop:null,hash:(location.hash||''),muted:null};"
         "var v=document.querySelector('video'); if(v){o.rs=v.readyState;"
         "  try{o.muted=!!v.muted;}catch(e){}"
+        "  try{if(isFinite(v.currentTime)) o.t=v.currentTime;}catch(e){}"
+        "  try{if(isFinite(v.duration)&&v.duration>0) o.dur=v.duration;}catch(e){}"
+        "  try{o.paused=!!v.paused;}catch(e){}"
         "  try{var q=v.getVideoPlaybackQuality&&v.getVideoPlaybackQuality(); if(q) o.f=q.totalVideoFrames;}catch(e){}}"
         "o.f=(typeof o.f==='number')?o.f:-1;"
         "if(g){"
         "  try{var vd=g.getVideoData&&g.getVideoData(); if(vd&&vd.video_id) o.vid=vd.video_id; if(vd&&vd.title) o.title=vd.title;}catch(e){}"
-        "  try{if(g.getCurrentTime) o.t=g.getCurrentTime();}catch(e){}"
-        "  try{if(g.getDuration) o.dur=g.getDuration();}catch(e){}"
-        "  try{if(g.getPlayerState) o.paused=(g.getPlayerState()!==1);}catch(e){}"
+        "  try{if(g.getCurrentTime){var gt=g.getCurrentTime(); if(isFinite(gt)&&gt>=0 && (gt>0||o.t<=0)) o.t=gt;}}catch(e){}"
+        "  try{if(g.getDuration){var gd=g.getDuration(); if(isFinite(gd)&&gd>0) o.dur=gd;}}catch(e){}"
+        "  try{if(g.getPlayerState){var ps=g.getPlayerState(); if(ps===1) o.paused=false; else if(ps===2||ps===0||ps===5) o.paused=true;}}catch(e){}"
         "  try{if(g.getLoopVideo) o.loop=!!g.getLoopVideo();}catch(e){}"
         "}"
         "if(!o.title){try{o.title=(document.title||'').slice(0,200);}catch(e){}"
         "  if(o.title==='YouTube') o.title='';"
         "}"
         "if(!o.vid){try{var u=new URL(location.href); o.vid=u.searchParams.get('v')||'';}catch(e){}}"
+        "if(!o.vid){try{var m=(location.hash||'').match(/[?&]v=([^&]+)/); if(m) o.vid=decodeURIComponent(m[1]);}catch(e){}}"
         "try{var cx=Math.floor((window.innerWidth||1920)/2),cy=Math.floor((window.innerHeight||1080)/2);"
         "var es=document.elementsFromPoint(cx,cy),wt=0;"
         "for(var i=0;i<es.length;i++){var tn=(es[i].tagName||'');if(tn.indexOf('YTLR-WATCH')===0){wt=1;break;}}"
@@ -1044,6 +1048,12 @@ static int read_state(int fd, pstate *s){
         "}catch(e){return JSON.stringify({err:String(e).slice(0,120)});}})()";
     char *v = eval_value(fd, expr, 4000);
     TMARK("read_state");
+    /* retry sekali kalau eval gagal / payload error (CDP timeout/transient) */
+    if(!v || strstr(v,"\"err\"")){
+        if(v) free(v);
+        sleep_ms(150);
+        v = eval_value(fd, expr, 4000);
+    }
     if(!v) return -1;
     /* payload error dari JS bukan status: jangan dibaca sebagai state all-zero */
     if(strstr(v,"\"err\"")){ free(v); return -1; }

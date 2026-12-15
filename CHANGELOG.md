@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.0.10 — 2026-12-15
+
+- **Status lebih robust (fix `OK=false` palsu):** `read_state` ambil `t/dur/paused/vid` dari elemen `<video>` + fallback hash `#/watch?v=...`, dan retry 1x saat eval CDP gagal/transient. Mengurangi kasus video sudah jalan tapi status terbaca kosong (`vid=`/`dur=0`/`t` tidak maju).
+
 ## v1.0.9 — 2026-12-15
 
 - **`pause`/`resume`/`stop` lebih andal:** selain memanggil API internal YouTube TV (`pauseVideo`/`playVideo`/`stopVideo`), kini juga mem-pause/play elemen `<video>` langsung dan melaporkan status aktual (`paused`/`playing`/`stopped`) dari state video. Mengatasi kasus API internal mengembalikan "no" / tidak berefek.
