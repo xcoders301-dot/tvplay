@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.0.9 — 2026-12-15
+
+- **`pause`/`resume`/`stop` lebih andal:** selain memanggil API internal YouTube TV (`pauseVideo`/`playVideo`/`stopVideo`), kini juga mem-pause/play elemen `<video>` langsung dan melaporkan status aktual (`paused`/`playing`/`stopped`) dari state video. Mengatasi kasus API internal mengembalikan "no" / tidak berefek.
+- **Mode senyap saat gagal `play`:** dengan `-q/--quiet`/`TVPLAY_QUIET=1`, baris `warn: ...` pada kegagalan `play` tidak dicetak lagi (status `OK=false` + exit code tetap).
+
 ## v1.0.8 — 2026-12-15
 
 - `next` pakai UI tombol transport native YouTube TV (`aria-label="Next"`) via klik CDP, bukan API `nextVideo()`/videoId watch-next.

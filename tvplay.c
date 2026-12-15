@@ -1889,11 +1889,13 @@ static int cmd_play(int *fdp, int *portp, const char *query){
             if(getenv("TVPLAY_DEBUG")) TLOGF("[tvplay] play gagal -> buang cache '%s'\n", g_cache_used_for);
             cache_drop_query(g_cache_used_for);
         }
-        if(strcmp(s.vid,id)!=0) fprintf(stderr,"warn: vid mismatch (got %s expected %s)\n", s.vid, id);
-        if(!dur_valid(s.dur)) fprintf(stderr,"warn: durasi belum terbaca (dur=%.1f)\n", s.dur);
-        if(delta<=0.3) fprintf(stderr,"warn: posisi tidak maju (delta=%.1f) — cek 'tvplay status' / 'tvplay ensure'\n", delta);
-        if(s.paused!=0) fprintf(stderr,"warn: paused=%d\n", s.paused);
-        if(!on_watch(&s)) fprintf(stderr,"warn: bukan halaman watch (hash=%s)\n", s.hash[0]?s.hash:"?");
+        if(!g_quiet){
+            if(strcmp(s.vid,id)!=0) fprintf(stderr,"warn: vid mismatch (got %s expected %s)\n", s.vid, id);
+            if(!dur_valid(s.dur)) fprintf(stderr,"warn: durasi belum terbaca (dur=%.1f)\n", s.dur);
+            if(delta<=0.3) fprintf(stderr,"warn: posisi tidak maju (delta=%.1f) — cek 'tvplay status' / 'tvplay ensure'\n", delta);
+            if(s.paused!=0) fprintf(stderr,"warn: paused=%d\n", s.paused);
+            if(!on_watch(&s)) fprintf(stderr,"warn: bukan halaman watch (hash=%s)\n", s.hash[0]?s.hash:"?");
+        }
     }
     *fdp=fd;
     free(id);
@@ -2966,7 +2968,10 @@ static int cmd_watch(int *fdp, int *portp, int interval_s){
 static int cmd_simple(int fd, const char *js, const char *label){
     char *res=eval_value(fd, js, 10000);
     if(!res){ fprintf(stderr,"error: %s gagal\n", label); return 1; }
-    printf("%s\n", res); free(res); return 0;
+    printf("%s\n", res);
+    int ok = (strcmp(res,"no")!=0 && strcmp(res,"null")!=0 && strstr(res,"ok\":false")==NULL);
+    free(res);
+    return ok?0:1;
 }
 
 /* next: pakai UI tombol transport native YouTube TV (>|), bukan videoId/API.
@@ -3344,12 +3349,39 @@ int main(int argc, char **argv){
         int iv = (argi<argc) ? atoi(argv[argi]) : 5;
         rc=cmd_watch(&fd,&port,iv);
     } else if(!strcmp(cmd,"pause")){
-        rc=cmd_simple(fd,"(function(){var g=window._yttv&&window._yttv.Gn; if(g&&g.pauseVideo){g.pauseVideo();return 'paused';} return 'no';})()","pause");
+        rc=cmd_simple(fd,
+            "(function(){try{"
+            "var g=window._yttv&&window._yttv.Gn;"
+            "if(g&&g.pauseVideo) g.pauseVideo();"
+            "var vs=document.querySelectorAll('video'); for(var i=0;i<vs.length;i++){try{vs[i].pause();}catch(e){}}"
+            "var v=document.querySelector('video');"
+            "if(v) return v.paused?'paused':'playing';"
+            "if(g&&g.pauseVideo) return 'paused';"
+            "return 'no';"
+            "}catch(e){return 'err:'+String(e).slice(0,80);}})()","pause");
     } else if(!strcmp(cmd,"resume")){
-        rc=cmd_simple(fd,"(function(){var g=window._yttv&&window._yttv.Gn; if(g&&g.playVideo){g.playVideo();return 'playing';} return 'no';})()","resume");
+        rc=cmd_simple(fd,
+            "(function(){try{"
+            "var g=window._yttv&&window._yttv.Gn;"
+            "if(g&&g.playVideo) g.playVideo();"
+            "var vs=document.querySelectorAll('video'); for(var i=0;i<vs.length;i++){try{if(vs[i].paused) vs[i].play();}catch(e){}}"
+            "var v=document.querySelector('video');"
+            "if(v) return v.paused?'paused':'playing';"
+            "if(g&&g.playVideo) return 'playing';"
+            "return 'no';"
+            "}catch(e){return 'err:'+String(e).slice(0,80);}})()","resume");
         if(rc==0) apply_loop(fd, OPT_LOOP);
     } else if(!strcmp(cmd,"stop")){
-        rc=cmd_simple(fd,"(function(){var g=window._yttv&&window._yttv.Gn; if(g&&g.stopVideo){g.stopVideo();return 'stopped';} return 'no';})()","stop");
+        rc=cmd_simple(fd,
+            "(function(){try{"
+            "var g=window._yttv&&window._yttv.Gn;"
+            "if(g&&g.stopVideo) g.stopVideo(); else if(g&&g.pauseVideo) g.pauseVideo();"
+            "var vs=document.querySelectorAll('video'); for(var i=0;i<vs.length;i++){try{vs[i].pause();}catch(e){}}"
+            "var v=document.querySelector('video');"
+            "if(v) return (v.paused||v.ended)?'stopped':'playing';"
+            "if(g&&(g.stopVideo||g.pauseVideo)) return 'stopped';"
+            "return 'no';"
+            "}catch(e){return 'err:'+String(e).slice(0,80);}})()","stop");
     } else if(!strcmp(cmd,"next")){
         rc=cmd_next(fd);
     } else if(!strcmp(cmd,"repeat")||!strcmp(cmd,"loop")){
