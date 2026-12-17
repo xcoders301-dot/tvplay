@@ -1035,6 +1035,7 @@ static int read_state(int fd, pstate *s){
         "  try{if(g.getPlayerState){var ps=g.getPlayerState(); if(ps===1) o.paused=false; else if(ps===2||ps===0||ps===5) o.paused=true;}}catch(e){}"
         "  try{if(g.getLoopVideo) o.loop=!!g.getLoopVideo();}catch(e){}"
         "}"
+        "try{if(o.loop===null){var _vl=document.querySelector('video'); if(_vl) o.loop=!!_vl.loop;}}catch(e){}"
         "if(!o.title){try{o.title=(document.title||'').slice(0,200);}catch(e){}"
         "  if(o.title==='YouTube') o.title='';"
         "}"
@@ -1462,12 +1463,16 @@ static int wake_screen(int *fdp, int *portp){
 static int apply_loop(int fd, int want){
     if(want<0) want=saved_loop();
     if(want<0) return 0;
-    char expr[512];
+    char expr[768];
     snprintf(expr,sizeof(expr),
-        "(function(){try{var g=window._yttv&&window._yttv.Gn;if(!g||typeof g.setLoopVideo!=='function') return JSON.stringify({ok:false,err:'no setLoopVideo'});"
-        "g.setLoopVideo(%s);var now=(typeof g.getLoopVideo==='function')?!!g.getLoopVideo():%s;"
+        "(function(){try{var want=%s;var now=want;var did=false;"
+        "var g=window._yttv&&window._yttv.Gn;"
+        "if(g&&typeof g.setLoopVideo==='function'){g.setLoopVideo(want);did=true;try{if(typeof g.getLoopVideo==='function') now=!!g.getLoopVideo();}catch(e){}}"
+        "var v=document.querySelector('video');"
+        "if(v){try{v.loop=want;if(!did) now=!!v.loop;did=true;}catch(e){}}"
+        "if(!did) return JSON.stringify({ok:false,err:'no loop control'});"
         "return JSON.stringify({ok:true,repeat:now});}catch(e){return JSON.stringify({ok:false,err:String(e).slice(0,120)});}})()",
-        want?"true":"false", want?"true":"false");
+        want?"true":"false");
     char *r=eval_value(fd,expr,3000);
     if(!r) return -1;
     int ok = json_ok(r);
