@@ -20,7 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 
-static const char *TV_HOST = "192.168.1.6";
+static const char *TV_HOST = "192.168.50.138";
 static const char *CACHE_PATH = "/root/tv/data/cdp_port";
 static const char *TOKEN_PATH = "/root/opencode/samsung_tv_token.json";
 static const char *APP_ID = "xvvl3S1bvH.TizenBrewStandalone";
@@ -1502,7 +1502,7 @@ static void usage(void){
         "  tvplay back [detik]          Mundur N detik (default 10)\n"
         "  tvplay fwd [detik]           Maju N detik (default 10)\n\n"
         "Env:\n"
-        "  TV_HOST        IP TV (default 192.168.1.6)\n"
+        "  TV_HOST        IP TV (default /root/tv/config.env, fallback 192.168.50.138)\n"
         "  TV_CDP_PORT    Paksa port CDP (menghindari scan)\n"
         "  TV_DMR_PORT    Port UPnP DMR (default 9197)\n"
         "  TVPLAY_DEBUG=1 Log CDP mentah\n"
@@ -3239,7 +3239,30 @@ static void acquire_instance_lock(void){
 
 int main(int argc, char **argv){
     signal(SIGPIPE, SIG_IGN);
-    const char *envh=getenv("TV_HOST"); if(envh&&*envh) TV_HOST=envh;
+    const char *envh=getenv("TV_HOST");
+    if(envh&&*envh) TV_HOST=envh;
+    else {
+        /* fallback: TV_HOST dari config.env (disinkron scripts/discover.sh) */
+        FILE *cf=fopen("/root/tv/config.env","r");
+        if(cf){
+            char line[256];
+            while(fgets(line,sizeof(line),cf)){
+                if(!strncmp(line,"TV_HOST=",8)){
+                    char *v=line+8;
+                    size_t n=strlen(v);
+                    while(n&&(v[n-1]=='\n'||v[n-1]=='\r'||v[n-1]==' '||v[n-1]=='\t')) v[--n]=0;
+                    while(*v==' '||*v=='\t') v++;
+                    if(*v){
+                        static char host_cfg[64];
+                        snprintf(host_cfg,sizeof(host_cfg),"%s",v);
+                        TV_HOST=host_cfg;
+                    }
+                    break;
+                }
+            }
+            fclose(cf);
+        }
+    }
     const char *envp=getenv("TV_CDP_PORT");
     if(envp&&*envp){ g_port=atoi(envp); write_cache_port(g_port); }
     const char *envd=getenv("TV_DMR_PORT"); if(envd&&*envd) TV_DMR_PORT=atoi(envd);
