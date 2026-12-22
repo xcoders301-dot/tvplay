@@ -1,3 +1,14 @@
+## v1.0.11 — 2026-12-22
+
+- **Tanpa IP hardcode:** `TV_HOST` di-resolve otomatis: env `TV_HOST` →
+  `/root/tv/config.env` → ARP `/proc/net/arp` by MAC `04:CB:01:E7:7E:5A`
+  (selaras dengan `/root/tv/scripts/tvconfig.py`). Fallback IP statis dihapus.
+- **Perintah `tvplay on` / `tvplay off`:** idempoten, lewat helper baru
+  `tv_power.py` (REST `PowerState` + WebSocket remote `:8002` `KEY_POWER`,
+  token `TV_TOKEN` di `config.env`, fallback `samsung_tv_token.json`),
+  menunggu perubahan state sampai 15 detik. Tidak memerlukan CDP.
+- Helper `tv_power.py` ikut disimpan di repo.
+
 # Changelog
 
 ## v1.0.10 — 2026-12-15
