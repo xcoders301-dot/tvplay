@@ -48,6 +48,7 @@ tvplay repeat on|off | repeat
 tvplay port
 tvplay vol [get|0-100]        # UPnP, tidak butuh CDP
 tvplay mute [get|0|1|on|off]  # UPnP, tidak butuh CDP
+tvplay on | off               # nyalakan/matikan TV dari standby (idempoten)
 ```
 
 Contoh:
@@ -56,6 +57,7 @@ Contoh:
 tvplay play -r "cuma kamu versi reggae"
 tvplay play dQw4w9WgXcQ
 tvplay play "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+tvplay off && sleep 5 && tvplay on
 ```
 
 Status exit `0` bila berhasil; output ringkas `OK=true vid=... t=... dur=...
@@ -85,6 +87,15 @@ paused=false loop=true`.
   `fwd`) menjalankan `ensure` lebih dulu lalu melanjutkan perintah.
   `status`, `port`, `vol`, `mute` sengaja tetap read-only / UPnP dan tidak
   menyalakan TizenBrew.
+- **Auto-detect IP TV (tanpa IP hardcode).** Prioritas: env `TV_HOST` →
+  `TV_HOST` di `/root/tv/config.env` → ARP `/proc/net/arp` by MAC
+  `04:CB:01:E7:7E:5A` (sama seperti `/root/tv/scripts/tvconfig.py`).
+  Set `TV_HOST` atau jalankan `/root/tv/scripts/discover.sh` bila IP DHCP berubah.
+- **Power on/off idempoten.** `tvplay on`/`off` memanggil helper
+  `/root/tv/scripts/tv_power.py`: baca `PowerState` REST `:8001`, kirim
+  `KEY_POWER` lewat WS remote `:8002` (token `TV_TOKEN` di `config.env`),
+  lalu tunggu state berubah. `KEY_POWERON` dan WoL/WLAN tidak bekerja di
+  firmware ini. Tidak butuh CDP.
 - **Tanpa watcher/daemon.** Tidak ada proses yang tersisa setelah perintah
   selesai; andalkan `play -r` untuk loop.
 - **Pencarian selalu memakai hasil teratas.** Tidak ada opsi nomor hasil
@@ -114,11 +125,14 @@ paused=false loop=true`.
 
 ## Konfigurasi
 
-- Token REST/WS Samsung: `/root/opencode/samsung_tv_token.json`
+- IP & token WS Samsung: `/root/tv/config.env` (`TV_HOST`, `TV_TOKEN`);
+  fallback token REST/WS: `/root/opencode/samsung_tv_token.json`
+- Helper power: `/root/tv/scripts/tv_power.py` (dibutuhkan `tvplay on|off`);
+  resolver IP Python: `/root/tv/scripts/tvconfig.py`
 - Cache: `/root/tv/data/` (`cdp_port`, `loop`, `last_vid`, `last_pos`,
   `search_cache`)
 - App TizenBrew: `xvvl3S1bvH.TizenBrewStandalone`
 
 ## Riwayat
 
-Lihat [`CHANGELOG.md`](CHANGELOG.md). Rilis saat ini: **v1.0.8** (`next` klik tombol transport native UI; scroll 1x bila tombol belum terlihat; `prev` dihapus; mode senyap `-q`).
+Lihat [`CHANGELOG.md`](CHANGELOG.md). Rilis saat ini: **v1.0.11** (auto-detect IP tanpa hardcode + `tvplay on|off` idempoten).
