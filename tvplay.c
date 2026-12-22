@@ -20,7 +20,10 @@
 #include <time.h>
 #include <unistd.h>
 
-static const char *TV_HOST = "192.168.50.138";
+static const char *TV_HOST = NULL;   /* di-resolve: env TV_HOST > config.env > ARP by MAC */
+static const char *CFG_PATH = "/root/tv/config.env";
+static const char *TV_MAC = "04:cb:01:e7:7e:5a";
+static char *read_token(void);
 static const char *CACHE_PATH = "/root/tv/data/cdp_port";
 static const char *TOKEN_PATH = "/root/opencode/samsung_tv_token.json";
 static const char *APP_ID = "xvvl3S1bvH.TizenBrewStandalone";
@@ -257,6 +260,90 @@ static int cmd_mute(int argc, char **argv, int argi){
     int now=-1; if(r2){ xml_get_tag_int(r2,"CurrentMute",&now); free(r2); }
     printf("mute=%d ok (now %d)\n", m, now);
     return 0;
+}
+
+/* ------------------------------------------------- host discovery & power */
+/* Baca nilai "key=value" dari /root/tv/config.env (tanpa IP hardcode di source). */
+static int cfg_get(const char *key, char *out, size_t outsz){
+    FILE *f=fopen(CFG_PATH,"r"); if(!f) return 0;
+    char line[512]; int ok=0; size_t kl=strlen(key);
+    while(fgets(line,sizeof(line),f)){
+        if(strncmp(line,key,kl) || line[kl]!='=') continue;
+        char *v=line+kl+1; size_t n=strlen(v);
+        while(n && (v[n-1]=='\n'||v[n-1]=='\r'||v[n-1]==' '||v[n-1]=='\t')) v[--n]=0;
+        while(*v==' '||*v=='\t') v++;
+        if(*v){ snprintf(out,outsz,"%s",v); ok=1; }
+        break;
+    }
+    fclose(f); return ok;
+}
+
+static int host_answers(const char *host,int port){
+    int fd=connect_tcp(host,port,800);
+    if(fd<0) return 0;
+    close(fd); return 1;
+}
+
+/* Cari IP TV dari tabel ARP berdasarkan MAC (sama seperti scripts/discover.sh). */
+static char *discover_host_from_arp(void){
+    FILE *f=fopen("/proc/net/arp","r"); if(!f) return NULL;
+    char line[512];
+    while(fgets(line,sizeof(line),f)){
+        char ip[64]={0}, mac[64]={0};
+        if(sscanf(line,"%63s %*s %*s %63s",ip,mac)==2 && !strcasecmp(mac,TV_MAC)){
+            fclose(f); return strdup(ip);
+        }
+    }
+    fclose(f); return NULL;
+}
+
+static void resolve_host(void){
+    const char *envh=getenv("TV_HOST");
+    if(envh && *envh){ TV_HOST=envh; return; }
+    static char host[64];
+    int has_cfg=cfg_get("TV_HOST",host,sizeof(host));
+    if(has_cfg && host_answers(host,8001)){ TV_HOST=host; return; }
+    char *arp=discover_host_from_arp();
+    if(arp){
+        if(host_answers(arp,8001)){
+            snprintf(host,sizeof(host),"%s",arp); free(arp); TV_HOST=host; return;
+        }
+        free(arp);
+    }
+    /* TV standby bisa saja tidak menjawab: tetap pakai IP terakhir dari config.env */
+    if(has_cfg){ TV_HOST=host; return; }
+    die("IP TV tidak diketahui: set TV_HOST atau jalankan /root/tv/scripts/discover.sh");
+}
+
+static int safe_arg(const char *s){
+    if(!s || !*s) return 0;
+    for(; *s; s++){
+        if(!(isalnum((unsigned char)*s) || *s=='.' || *s=='-' || *s=='_' || *s==':')) return 0;
+    }
+    return 1;
+}
+
+static char *read_ws_token(void){
+    char t[128];
+    if(cfg_get("TV_TOKEN",t,sizeof(t)) && *t) return strdup(t);
+    return read_token(); /* fallback: /root/opencode/samsung_tv_token.json */
+}
+
+/* tvplay on|off -> idempoten, lewat /root/tv/scripts/tv_power.py (REST + WS KEY_POWER) */
+static int cmd_power(int want_on){
+    char *tok=read_ws_token();
+    char cmd[1024];
+    const char *arg=want_on?"on":"off";
+    if(!safe_arg(TV_HOST)){ fprintf(stderr,"error: IP TV tidak valid: %s\n",TV_HOST?TV_HOST:""); free(tok); return 1; }
+    if(tok && !safe_arg(tok)){ fprintf(stderr,"error: token WS tidak valid\n"); free(tok); return 1; }
+    if(tok && *tok)
+        snprintf(cmd,sizeof(cmd),"python3 /root/tv/scripts/tv_power.py '%s' %s '%s'",TV_HOST,arg,tok);
+    else
+        snprintf(cmd,sizeof(cmd),"python3 /root/tv/scripts/tv_power.py '%s' %s",TV_HOST,arg);
+    free(tok);
+    if(g_quiet) strncat(cmd," >/dev/null",sizeof(cmd)-strlen(cmd)-1);
+    int rc=system(cmd);
+    return rc==0?0:1;
 }
 
 static int port_alive(int port){
@@ -1495,6 +1582,8 @@ static void usage(void){
         "  tvplay pause                 Pause\n"
         "  tvplay resume                Resume + wake screen + loop tersimpan\n"
         "  tvplay stop                  Stop\n"
+        "  tvplay on                    Nyalakan TV dari standby (idempoten)\n"
+        "  tvplay off                   Matikan TV ke standby (idempoten)\n"
         "  tvplay vol [get|0-100]       Baca/set volume TV (UPnP)\n"
         "  tvplay mute [get|0|1|on|off] Baca/set mute TV (UPnP)\n"
         "  tvplay repeat [get|on|off|toggle]  Baca/set loop video (state disimpan untuk play/ensure)\n"
@@ -1502,7 +1591,7 @@ static void usage(void){
         "  tvplay back [detik]          Mundur N detik (default 10)\n"
         "  tvplay fwd [detik]           Maju N detik (default 10)\n\n"
         "Env:\n"
-        "  TV_HOST        IP TV (default /root/tv/config.env, fallback 192.168.50.138)\n"
+        "  TV_HOST        IP TV (auto: env > /root/tv/config.env > ARP by MAC)\n"
         "  TV_CDP_PORT    Paksa port CDP (menghindari scan)\n"
         "  TV_DMR_PORT    Port UPnP DMR (default 9197)\n"
         "  TVPLAY_DEBUG=1 Log CDP mentah\n"
@@ -3221,7 +3310,7 @@ static int cmd_needs_cdp(const char *cmd){
            !strcmp(cmd,"loop")||!strcmp(cmd,"seek")||!strcmp(cmd,"pause")||
            !strcmp(cmd,"stop")||!strcmp(cmd,"back")||!strcmp(cmd,"rewind")||
            !strcmp(cmd,"fwd")||!strcmp(cmd,"forward")||!strcmp(cmd,"ff")||
-           !strcmp(cmd,"next");
+           !strcmp(cmd,"next")||!strcmp(cmd,"on")||!strcmp(cmd,"off");
 }
 
 /* Single-instance lock: kalau sudah ada proses tvplay lain, langsung keluar. */
@@ -3239,30 +3328,7 @@ static void acquire_instance_lock(void){
 
 int main(int argc, char **argv){
     signal(SIGPIPE, SIG_IGN);
-    const char *envh=getenv("TV_HOST");
-    if(envh&&*envh) TV_HOST=envh;
-    else {
-        /* fallback: TV_HOST dari config.env (disinkron scripts/discover.sh) */
-        FILE *cf=fopen("/root/tv/config.env","r");
-        if(cf){
-            char line[256];
-            while(fgets(line,sizeof(line),cf)){
-                if(!strncmp(line,"TV_HOST=",8)){
-                    char *v=line+8;
-                    size_t n=strlen(v);
-                    while(n&&(v[n-1]=='\n'||v[n-1]=='\r'||v[n-1]==' '||v[n-1]=='\t')) v[--n]=0;
-                    while(*v==' '||*v=='\t') v++;
-                    if(*v){
-                        static char host_cfg[64];
-                        snprintf(host_cfg,sizeof(host_cfg),"%s",v);
-                        TV_HOST=host_cfg;
-                    }
-                    break;
-                }
-            }
-            fclose(cf);
-        }
-    }
+    resolve_host();
     const char *envp=getenv("TV_CDP_PORT");
     if(envp&&*envp){ g_port=atoi(envp); write_cache_port(g_port); }
     const char *envd=getenv("TV_DMR_PORT"); if(envd&&*envd) TV_DMR_PORT=atoi(envd);
@@ -3286,7 +3352,8 @@ int main(int argc, char **argv){
            !strcmp(argv[1],"seek")||!strcmp(argv[1],"back")||!strcmp(argv[1],"rewind")||
            !strcmp(argv[1],"fwd")||!strcmp(argv[1],"forward")||!strcmp(argv[1],"ff")||
            !strcmp(argv[1],"ensure")||!strcmp(argv[1],"wake")||!strcmp(argv[1],"front")||
-           !strcmp(argv[1],"watch")||!strcmp(argv[1],"next")){
+           !strcmp(argv[1],"watch")||!strcmp(argv[1],"next")||
+           !strcmp(argv[1],"on")||!strcmp(argv[1],"off")){
             cmd=argv[1]; argi=2;
             if(!strcmp(cmd,"wake")) cmd="ensure";
         } else {
@@ -3318,6 +3385,7 @@ int main(int argc, char **argv){
         write_small_file(WATCH_PID_PATH,pb);
     }
 
+    if(!strcmp(cmd,"on")||!strcmp(cmd,"off")) return cmd_power(!strcmp(cmd,"on"));
     if(!strcmp(cmd,"vol")||!strcmp(cmd,"volume")) return cmd_vol(argc, argv, argi);
     if(!strcmp(cmd,"mute")) return cmd_mute(argc, argv, argi);
 
