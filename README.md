@@ -50,7 +50,7 @@ tvplay play [-r] "<judul|videoId|url>"   # putar (-r = loop)
 tvplay status | pause | resume | stop | next
 tvplay seek <detik> | back [detik] | fwd [detik]
 tvplay repeat [get|on|off]
-tvplay vol [get|0-100] | mute [get|0|1|on|off]   # UPnP, tanpa CDP
+tvplay vol [get|0-100|+N|-N] | mute [...]         # UPnP, tanpa CDP
 tvplay on | off                          # power standby (idempoten, tanpa CDP)
 tvplay ensure | front | port
 ```
