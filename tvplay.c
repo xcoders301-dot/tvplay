@@ -224,11 +224,28 @@ static int cmd_vol(int argc, char **argv, int argi){
         else printf("volume=%d\n", v);
         return 0;
     }
-    /* set */
+    /* set: absolut 0-100 atau relatif +N / -N (clamp 0..100) */
     const char *val=argv[argi];
-    char *end=NULL; long n=strtol(val,&end,10);
-    if(!end || *end!='\0' || n<0 || n>100){
-        fprintf(stderr,"error: volume harus angka 0-100 (atau 'get')\n"); return 2;
+    long n=0;
+    int relative=(*val=='+' || *val=='-');
+    if(relative && !val[1]) n=(*val=='+')?1:-1;
+    else {
+        char *end=NULL; n=strtol(val,&end,10);
+        if(!end || *end!='\0' || (!relative && (n<0 || n>100))){
+            fprintf(stderr,"error: volume harus 0-100, +N, -N atau 'get'\n"); return 2;
+        }
+    }
+    if(relative){
+        char *r=soap_rendering_action("GetVolume","<Channel>Master</Channel>");
+        int cur=-1;
+        if(!r || !xml_get_tag_int(r,"CurrentVolume",&cur)){
+            fprintf(stderr,"error: gagal baca volume saat ini (UPnP %s:%d)\n", TV_HOST, TV_DMR_PORT);
+            free(r); return 1;
+        }
+        free(r);
+        n=cur+n;
+        if(n<0) n=0;
+        if(n>100) n=100;
     }
     char args[128]; snprintf(args,sizeof(args),"<Channel>Master</Channel><DesiredVolume>%ld</DesiredVolume>", n);
     char *r=soap_rendering_action("SetVolume", args);
@@ -1584,7 +1601,7 @@ static void usage(void){
         "  tvplay stop                  Stop\n"
         "  tvplay on                    Nyalakan TV dari standby (idempoten)\n"
         "  tvplay off                   Matikan TV ke standby (idempoten)\n"
-        "  tvplay vol [get|0-100]       Baca/set volume TV (UPnP)\n"
+        "  tvplay vol [get|0-100|+N|-N] Baca/set volume TV (UPnP; +N/-N relatif)\n"
         "  tvplay mute [get|0|1|on|off] Baca/set mute TV (UPnP)\n"
         "  tvplay repeat [get|on|off|toggle]  Baca/set loop video (state disimpan untuk play/ensure)\n"
         "  tvplay seek <+/-detik|detik> Mundur/maju relatif (+/-) atau lompat ke detik absolut\n"
