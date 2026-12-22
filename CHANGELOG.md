@@ -1,3 +1,9 @@
+## v1.0.12 — 2026-12-23
+
+- **`vol`/`volume` mendukung nilai relatif** `+N` / `-N` (dan `+`/`-` = ±1),
+  dihitung dari volume saat ini lalu di-clamp ke `0..100`. Absolut `0-100`
+  dan `get` tetap seperti sebelumnya. Contoh: `tvplay vol -3`, `tvplay vol +5`.
+
 ## v1.0.11 — 2026-12-22
 
 - **Tanpa IP hardcode:** `TV_HOST` di-resolve otomatis: env `TV_HOST` →
