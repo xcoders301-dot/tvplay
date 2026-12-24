@@ -35,8 +35,8 @@ tvplay status
 ```
 
 Tidak perlu wrapper ataupun skrip Python lagi. Build manual / CI:
-`aarch64-linux-gnu-gcc -O2 -Wall -Wextra -s -static -o tvplay tvplay.c -lssl -lcrypto -lz -lzstd -ldl -lpthread`
-atau jalankan workflow GitHub Actions `build-tvplay` (cross OpenSSL statis arm64).
+workflow GitHub Actions `build-tvplay` (membangun OpenSSL 3 statis arm64 dengan
+`no-jitter no-comp` lalu menautkannya ke `tvplay.c`).
 
 ## Pemakaian
 

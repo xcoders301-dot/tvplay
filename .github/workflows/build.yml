@@ -8,18 +8,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: toolchain + OpenSSL statis arm64
+      - name: toolchain arm64
         run: |
-          sudo dpkg --add-architecture arm64
-          sudo sed -i 's/^deb /deb [arch=amd64] /' /etc/apt/sources.list
-          echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports $(lsb_release -cs) main universe" \
-            | sudo tee /etc/apt/sources.list.d/arm64-ports.list
           sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
-            libssl-dev:arm64 zlib1g-dev:arm64 libzstd-dev:arm64
-          ls -l /usr/lib/aarch64-linux-gnu/libssl.a /usr/lib/aarch64-linux-gnu/libcrypto.a
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: OpenSSL statis arm64 (no-jitter, no-comp)
+        run: |
+          curl -fLsS https://www.openssl.org/source/openssl-3.3.2.tar.gz -o /tmp/openssl.tar.gz
+          tar xzf /tmp/openssl.tar.gz -C /tmp
+          cd /tmp/openssl-3.3.2
+          ./Configure linux-aarch64 --cross-compile-prefix=aarch64-linux-gnu- \
+            no-shared no-tests no-jitter no-comp --prefix=/opt/ossl-arm64
+          make -j4 build_sw
+          make install_sw
       - name: build aarch64 static
-        run: aarch64-linux-gnu-gcc -O2 -Wall -Wextra -s -static -o tvplay tvplay.c -lssl -lcrypto -lz -lzstd -ldl -lpthread
+        run: |
+          aarch64-linux-gnu-gcc -O2 -Wall -Wextra -s -static \
+            -I/opt/ossl-arm64/include -o tvplay tvplay.c \
+            /opt/ossl-arm64/lib/libssl.a /opt/ossl-arm64/lib/libcrypto.a -ldl -lpthread
       - name: info
         run: file tvplay && ls -l tvplay
       - uses: actions/upload-artifact@v4
