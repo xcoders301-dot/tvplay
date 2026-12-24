@@ -12,7 +12,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-      - name: OpenSSL statis arm64 (no-jitter, no-comp)
+      - name: OpenSSL statis arm64 (no-comp)
         run: |
           curl -fLsS https://www.openssl.org/source/openssl-3.3.2.tar.gz -o /tmp/openssl.tar.gz
           tar xzf /tmp/openssl.tar.gz -C /tmp

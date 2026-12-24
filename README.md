@@ -34,9 +34,10 @@ chmod 755 /usr/local/bin/tvplay
 tvplay status
 ```
 
-Tidak perlu wrapper ataupun skrip Python lagi. Build manual / CI:
-workflow GitHub Actions `build-tvplay` (membangun OpenSSL 3 statis arm64 dengan
-`no-jitter no-comp` lalu menautkannya ke `tvplay.c`).
+Tidak perlu wrapper ataupun skrip Python lagi. Build via workflow GitHub Actions
+`build-tvplay` (membangun OpenSSL 3.3.2 statis arm64 dengan `no-comp` lalu
+menautkannya ke `tvplay.c`). Rilis terbaru:
+[xcoders301-dot/tvplay/releases](https://github.com/xcoders301-dot/tvplay/releases).
 
 ## Pemakaian
 

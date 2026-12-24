@@ -13,7 +13,8 @@
   `TVPLAY_PAIR=1` untuk memaksa.
 - **`on`/`off` langsung di C:** REST `PowerState` + `KEY_POWER` via WSS, tanpa
   `tv_power.py`.
-- Workflow CI menambah `libssl-dev:arm64` dan `-lssl -lcrypto` untuk build statis.
+- Workflow CI membangun OpenSSL 3.3.2 statis arm64 dari source (`no-comp`) lalu
+  menautkannya ke `tvplay.c` (bukan `libssl-dev:arm64` distro).
 
 ## v1.0.13 — 2026-12-24
 
