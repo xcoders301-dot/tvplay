@@ -3,8 +3,11 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -20,10 +23,12 @@
 #include <time.h>
 #include <unistd.h>
 
-static const char *TV_HOST = NULL;   /* di-resolve: env TV_HOST > config.env > ARP by MAC */
+static const char *TV_HOST = NULL;   /* di-resolve: env TV_HOST > config.env > ARP > REST lintas subnet */
 static const char *CFG_PATH = "/root/tv/config.env";
+static const char *PAIR_COOLDOWN_PATH = "/root/tv/data/last_pair_attempt";
 static const char *TV_MAC = "04:cb:01:e7:7e:5a";
 static char *read_token(void);
+static int cmd_power(int want_on);
 static const char *CACHE_PATH = "/root/tv/data/cdp_port";
 static const char *TOKEN_PATH = "/root/opencode/samsung_tv_token.json";
 static const char *APP_ID = "xvvl3S1bvH.TizenBrewStandalone";
@@ -295,6 +300,31 @@ static int cfg_get(const char *key, char *out, size_t outsz){
     fclose(f); return ok;
 }
 
+/* Tulis key=value ke config.env (pertahankan baris lain). */
+static int cfg_set(const char *key, const char *val){
+    char tmp[600]; snprintf(tmp,sizeof(tmp),"%s.tmp",CFG_PATH);
+    FILE *f=fopen(CFG_PATH,"r"); if(!f) return -1;
+    FILE *o=fopen(tmp,"w"); if(!o){ fclose(f); return -1; }
+    char line[1024]; int found=0; size_t kl=strlen(key);
+    while(fgets(line,sizeof(line),f)){
+        if(!strncmp(line,key,kl) && line[kl]=='='){
+            fprintf(o,"%s=%s\n",key,val); found=1;
+        } else fputs(line,o);
+    }
+    fclose(f);
+    if(!found) fprintf(o,"%s=%s\n",key,val);
+    if(fclose(o)!=0 || rename(tmp,CFG_PATH)!=0){ unlink(tmp); return -1; }
+    return 0;
+}
+
+static void write_token_file(const char *host, const char *tok){
+    char tmp[600]; snprintf(tmp,sizeof(tmp),"%s.tmp",TOKEN_PATH);
+    FILE *f=fopen(tmp,"w"); if(!f) return;
+    fprintf(f,"{\"ip\":\"%s\",\"token\":\"%s\",\"saved\":\"\"}\n",host?host:"",tok);
+    fclose(f);
+    if(rename(tmp,TOKEN_PATH)!=0) unlink(tmp);
+}
+
 static int host_answers(const char *host,int port){
     int fd=connect_tcp(host,port,800);
     if(fd<0) return 0;
@@ -314,6 +344,107 @@ static char *discover_host_from_arp(void){
     fclose(f); return NULL;
 }
 
+static int is_samsung_tv(const char *ip){
+    char *b=http_get_auth(ip,8001,"/api/v2/",NULL);
+    if(!b) return 0;
+    int ok=(strstr(b,"UA55U8000FKXXD")!=NULL || strstr(b,"Crystal UHD")!=NULL);
+    free(b); return ok;
+}
+
+static void add_prefix(int *pfx, int *n, int p){
+    if(p<0 || p>255 || *n>=32) return;
+    for(int i=0;i<*n;i++) if(pfx[i]==p) return;
+    pfx[(*n)++]=p;
+}
+
+static void add_ip_unique(char (*ips)[16], int *cnt, int max, const char *ip){
+    if(!ip || !*ip || *cnt>=max) return;
+    for(int i=0;i<*cnt;i++) if(!strcmp(ips[i],ip)) return;
+    snprintf(ips[*cnt],16,"%s",ip);
+    (*cnt)++;
+}
+
+/* Discovery REST /api/v2/ lintas subnet (tanpa token) + auto-sync config.env.
+   Dipakai bila config.env dan ARP tidak menjawab (mis. TV pindah subnet). */
+static char *discover_host_rest(const char *old_host){
+    int pfx[32], np=0;
+    /* subnet lokal & gateway didahulukan */
+    struct ifaddrs *ifa=NULL;
+    if(getifaddrs(&ifa)==0){
+        for(struct ifaddrs *p=ifa;p;p=p->ifa_next){
+            if(!p->ifa_addr || p->ifa_addr->sa_family!=AF_INET) continue;
+            struct sockaddr_in *s=(struct sockaddr_in*)p->ifa_addr;
+            unsigned char *b=(unsigned char*)&s->sin_addr;
+            if(b[0]==192 && b[1]==168) add_prefix(pfx,&np,b[2]);
+        }
+        freeifaddrs(ifa);
+    }
+    FILE *f=fopen("/proc/net/route","r");
+    if(f){
+        char line[512];
+        while(fgets(line,sizeof(line),f)){
+            unsigned dst=0,gw=0;
+            if(sscanf(line,"%*s %x %x",&dst,&gw)==2 && dst==0) add_prefix(pfx,&np,gw&0xff);
+        }
+        fclose(f);
+    }
+    const char *files[]={CFG_PATH,"/root/tv/README.md"};
+    for(int fi=0;fi<2;fi++){
+        FILE *ff=fopen(files[fi],"r"); if(!ff) continue;
+        char line[1024];
+        while(fgets(line,sizeof(line),ff)){
+            char *p=line;
+            while((p=strstr(p,"192.168."))!=NULL){
+                add_prefix(pfx,&np,atoi(p+8));
+                p+=8;
+            }
+        }
+        fclose(ff);
+    }
+    const int common[]={50,52,1,4,110,100,2,10};
+    for(size_t i=0;i<sizeof(common)/sizeof(common[0]);i++) add_prefix(pfx,&np,common[i]);
+
+    int max=np*254+8;
+    char (*ips)[16]=calloc((size_t)max,16);
+    if(!ips) return NULL;
+    int cnt=0;
+    add_ip_unique(ips,&cnt,max,old_host);
+    char *arp=discover_host_from_arp();
+    add_ip_unique(ips,&cnt,max,arp); free(arp);
+    for(int i=0;i<np;i++){
+        for(int h=1;h<=254;h++){
+            char ip[32]; snprintf(ip,sizeof(ip),"192.168.%d.%d",pfx[i],h);
+            add_ip_unique(ips,&cnt,max,ip);
+        }
+    }
+    char *hit=NULL;
+    for(int base=0;base<cnt && !hit;base+=1024){
+        int hi2=base+1024; if(hi2>cnt) hi2=cnt;
+        struct pollfd pfds[1024]; int idx[1024], nf=0;
+        for(int i=base;i<hi2;i++){
+            int fd=socket(AF_INET,SOCK_STREAM,0); if(fd<0) continue;
+            int fl=fcntl(fd,F_GETFL,0); fcntl(fd,F_SETFL,fl|O_NONBLOCK);
+            struct sockaddr_in sa; memset(&sa,0,sizeof(sa));
+            sa.sin_family=AF_INET; sa.sin_port=htons(8001);
+            inet_pton(AF_INET,ips[i],&sa.sin_addr);
+            int r=connect(fd,(struct sockaddr*)&sa,sizeof(sa));
+            if(r==0 || errno==EINPROGRESS){ pfds[nf].fd=fd; pfds[nf].events=POLLOUT; pfds[nf].revents=0; idx[nf]=i; nf++; }
+            else close(fd);
+        }
+        if(nf==0) continue;
+        poll(pfds,nf,80);
+        for(int j=0;j<nf && !hit;j++){
+            int err=0; socklen_t el=sizeof(err);
+            getsockopt(pfds[j].fd,SOL_SOCKET,SO_ERROR,&err,&el);
+            if(err==0 && (pfds[j].revents & (POLLOUT|POLLERR|POLLHUP)) && is_samsung_tv(ips[idx[j]]))
+                hit=strdup(ips[idx[j]]);
+            close(pfds[j].fd);
+        }
+    }
+    free(ips);
+    return hit;
+}
+
 static void resolve_host(void){
     const char *envh=getenv("TV_HOST");
     if(envh && *envh){ TV_HOST=envh; return; }
@@ -323,9 +454,15 @@ static void resolve_host(void){
     char *arp=discover_host_from_arp();
     if(arp){
         if(host_answers(arp,8001)){
-            snprintf(host,sizeof(host),"%s",arp); free(arp); TV_HOST=host; return;
+            snprintf(host,sizeof(host),"%s",arp); free(arp);
+            cfg_set("TV_HOST",host); TV_HOST=host; return;
         }
         free(arp);
+    }
+    char *found=discover_host_rest(has_cfg?host:NULL);
+    if(found){
+        snprintf(host,sizeof(host),"%s",found); free(found);
+        cfg_set("TV_HOST",host); TV_HOST=host; return;
     }
     /* TV standby bisa saja tidak menjawab: tetap pakai IP terakhir dari config.env */
     if(has_cfg){ TV_HOST=host; return; }
@@ -344,23 +481,6 @@ static char *read_ws_token(void){
     char t[128];
     if(cfg_get("TV_TOKEN",t,sizeof(t)) && *t) return strdup(t);
     return read_token(); /* fallback: /root/opencode/samsung_tv_token.json */
-}
-
-/* tvplay on|off -> idempoten, lewat /root/tv/scripts/tv_power.py (REST + WS KEY_POWER) */
-static int cmd_power(int want_on){
-    char *tok=read_ws_token();
-    char cmd[1024];
-    const char *arg=want_on?"on":"off";
-    if(!safe_arg(TV_HOST)){ fprintf(stderr,"error: IP TV tidak valid: %s\n",TV_HOST?TV_HOST:""); free(tok); return 1; }
-    if(tok && !safe_arg(tok)){ fprintf(stderr,"error: token WS tidak valid\n"); free(tok); return 1; }
-    if(tok && *tok)
-        snprintf(cmd,sizeof(cmd),"python3 /root/tv/scripts/tv_power.py '%s' %s '%s'",TV_HOST,arg,tok);
-    else
-        snprintf(cmd,sizeof(cmd),"python3 /root/tv/scripts/tv_power.py '%s' %s",TV_HOST,arg);
-    free(tok);
-    if(g_quiet) strncat(cmd," >/dev/null",sizeof(cmd)-strlen(cmd)-1);
-    int rc=system(cmd);
-    return rc==0?0:1;
 }
 
 static int port_alive(int port){
@@ -494,8 +614,69 @@ static int scan_for_port(void){
     return 0;
 }
 
-/* --- minimal websocket (RFC6455) client, text frames, masked --- */
+/* --- minimal websocket (RFC6455) client, text frames, masked (ws:// & wss://) --- */
+static SSL *g_ws_ssl=NULL;
+
+static int io_send(int fd, const void *buf, size_t n){
+    if(g_ws_ssl) return SSL_write(g_ws_ssl,buf,(int)n)==(int)n ? 0 : -1;
+    return send_all(fd,buf,n);
+}
+static ssize_t io_recv(int fd, void *buf, size_t n, int flags){
+    if(g_ws_ssl) return SSL_read(g_ws_ssl,buf,(int)n);
+    return recv(fd,buf,n,flags);
+}
+static ssize_t io_recv_all(int fd, void *buf, size_t n){
+    size_t got=0;
+    while(got<n){
+        ssize_t r=io_recv(fd,(char*)buf+got,n-got,0);
+        if(r<=0) return -1;
+        got+=(size_t)r;
+    }
+    return (ssize_t)got;
+}
+
+static int remote_ws_connect(const char *host,int port,const char *path){
+    int fd=connect_tcp(host,port,4000); if(fd<0) return -1;
+    g_ws_ssl=NULL;
+    if(port==8002){ /* Samsung remote control pakai TLS (wss) */
+        SSL_CTX *ctx=SSL_CTX_new(TLS_client_method());
+        if(!ctx){ close(fd); return -1; }
+        SSL *ssl=SSL_new(ctx); SSL_CTX_free(ctx);
+        if(!ssl){ close(fd); return -1; }
+        SSL_set_fd(ssl,fd);
+        if(SSL_connect(ssl)!=1){ SSL_free(ssl); close(fd); return -1; }
+        g_ws_ssl=ssl;
+    }
+    const char *key="dGhlIHNhbXBsZSBub25jZQ==";
+    char req[1200];
+    snprintf(req,sizeof(req),
+        "GET %s HTTP/1.1\r\n"
+        "Host: %s:%d\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: %s\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "Origin: https://%s\r\n"
+        "\r\n", path, host, port, key, host);
+    if(io_send(fd,req,strlen(req))<0){ if(g_ws_ssl) SSL_free(g_ws_ssl); g_ws_ssl=NULL; close(fd); return -1; }
+    char buf[4096]; size_t len=0;
+    while(len+1<sizeof(buf)){
+        ssize_t n=io_recv(fd,buf+len,sizeof(buf)-1-len,0);
+        if(n<=0){ if(g_ws_ssl) SSL_free(g_ws_ssl); g_ws_ssl=NULL; close(fd); return -1; }
+        len+=n; buf[len]=0;
+        if(strstr(buf,"\r\n\r\n")) break;
+    }
+    if(!strstr(buf," 101 ")){ if(g_ws_ssl) SSL_free(g_ws_ssl); g_ws_ssl=NULL; close(fd); return -1; }
+    return fd;
+}
+
+static void remote_ws_close(int fd){
+    if(g_ws_ssl){ SSL_free(g_ws_ssl); g_ws_ssl=NULL; }
+    if(fd>=0) close(fd);
+}
+
 static int ws_connect_url(const char *wsurl){
+    g_ws_ssl=NULL;
     /* ws://host:port/path */
     if(strncmp(wsurl,"ws://",5)!=0) return -1;
     const char *h=wsurl+5; const char *slash=strchr(h,'/'); if(!slash) return -1;
@@ -538,10 +719,10 @@ static int ws_send_text(int fd, const char *msg){
     else { hdr[1]=0x80 | 127; for(int i=0;i<8;i++) hdr[2+i]= (mlen >> (56-8*i)) & 0xff; hlen=10; }
     unsigned char mask[4] = {0x11,0x22,0x33,0x44};
     memcpy(hdr+hlen,mask,4); hlen+=4;
-    if(send_all(fd,hdr,hlen)<0) return -1;
+    if(io_send(fd,hdr,hlen)<0) return -1;
     unsigned char *payload=malloc(mlen); if(!payload) return -1;
     for(size_t i=0;i<mlen;i++) payload[i]=((unsigned char)msg[i]) ^ mask[i%4];
-    int r=send_all(fd,payload,mlen); free(payload); return r;
+    int r=io_send(fd,payload,mlen); free(payload); return r;
 }
 
 #define WS_MAX_TEXT (8u*1024u*1024u)
@@ -554,16 +735,16 @@ static char *ws_recv_text(int fd, int timeout_ms){
     char *acc=NULL; size_t alen=0; int fragmented=0;
     for(;;){
         unsigned char hdr[2];
-        ssize_t n=recv(fd,hdr,2,MSG_WAITALL); if(n!=2){ free(acc); return NULL; }
+        ssize_t n=io_recv_all(fd,hdr,2); if(n!=2){ free(acc); return NULL; }
         int fin=(hdr[0]&0x80)!=0; int op=hdr[0]&0x0f; int masked=(hdr[1]&0x80)!=0;
         unsigned long long plen = hdr[1]&0x7f;
-        if(plen==126){ unsigned char ext[2]; if(recv(fd,ext,2,MSG_WAITALL)!=2){free(acc);return NULL;} plen=(ext[0]<<8)|ext[1]; }
-        else if(plen==127){ unsigned char ext[8]; if(recv(fd,ext,8,MSG_WAITALL)!=8){free(acc);return NULL;} plen=0; for(int i=0;i<8;i++) plen=(plen<<8)|ext[i]; }
-        unsigned char mkey[4]={0}; if(masked){ if(recv(fd,mkey,4,MSG_WAITALL)!=4){free(acc);return NULL;} }
+        if(plen==126){ unsigned char ext[2]; if(io_recv_all(fd,ext,2)!=2){free(acc);return NULL;} plen=(ext[0]<<8)|ext[1]; }
+        else if(plen==127){ unsigned char ext[8]; if(io_recv_all(fd,ext,8)!=8){free(acc);return NULL;} plen=0; for(int i=0;i<8;i++) plen=(plen<<8)|ext[i]; }
+        unsigned char mkey[4]={0}; if(masked){ if(io_recv_all(fd,mkey,4)!=4){free(acc);return NULL;} }
         /* batasi ukuran: hindari alokasi liar dari header/ekstensi korup */
         if(plen > WS_MAX_TEXT || (size_t)plen + alen + 1 > WS_MAX_TEXT){ free(acc); return NULL; }
         char *payload=malloc((size_t)plen+1); if(!payload){ free(acc); return NULL; }
-        size_t got=0; while(got<plen){ ssize_t r=recv(fd,payload+got,(size_t)plen-got,0); if(r<=0){ free(payload); free(acc); return NULL; } got+=r; }
+        size_t got=0; while(got<plen){ ssize_t r=io_recv(fd,payload+got,(size_t)plen-got,0); if(r<=0){ free(payload); free(acc); return NULL; } got+=r; }
         if(masked) for(size_t i=0;i<plen;i++) payload[i]^=mkey[i%4];
         payload[plen]=0;
 
@@ -686,6 +867,105 @@ static int json_get_string(const char *json, const char *key, char *out, size_t 
         size_t i=0; while(*p && *p!=',' && *p!='}' && *p!=']' && !isspace((unsigned char)*p) && i+1<outsz){ out[i++]=*p++; }
         out[i]=0; return i>0;
     }
+}
+
+/* Pairing ulang lewat wss://:8002 (popup Allow/Izinkan di TV).
+   Token baru disimpan ke /root/opencode/samsung_tv_token.json & config.env. */
+static int pair_token(const char *host){
+    time_t now=time(NULL);
+    if(!getenv("TVPLAY_PAIR")){
+        FILE *f=fopen(PAIR_COOLDOWN_PATH,"r");
+        if(f){
+            long t=0;
+            if(fscanf(f,"%ld",&t)==1 && now-t<600){ fclose(f); return -1; }
+            fclose(f);
+        }
+    }
+    FILE *cf=fopen(PAIR_COOLDOWN_PATH,"w");
+    if(cf){ fprintf(cf,"%ld\n",(long)now); fclose(cf); }
+    int wait=120;
+    const char *w=getenv("TV_PAIR_WAIT");
+    if(w && atoi(w)>0) wait=atoi(w);
+    fprintf(stderr,"[tvplay] token REST tidak valid -> minta pairing (tekan Allow/Izinkan di TV, maks %ds)\n",wait);
+    time_t deadline=now+wait;
+    /* name = base64("STB-arm64") */
+    const char *path="/api/v2/channels/samsung.remote.control?name=U1RCLWFybTY0&kus=1";
+    while(time(NULL)<deadline){
+        int fd=remote_ws_connect(host,8002,path);
+        if(fd>=0){
+            for(int k=0;k<3 && time(NULL)<deadline;k++){
+                char *msg=ws_recv_text(fd,2000);
+                if(!msg) break;
+                if(strstr(msg,"ms.channel.connect")){
+                    char tok[256];
+                    int have=json_get_string(msg,"token",tok,sizeof(tok));
+                    free(msg);
+                    remote_ws_close(fd);
+                    if(have && *tok){
+                        cfg_set("TV_TOKEN",tok);
+                        write_token_file(host,tok);
+                        fprintf(stderr,"[tvplay] token pairing tersimpan\n");
+                        return 0;
+                    }
+                    return -1;
+                }
+                free(msg);
+            }
+            remote_ws_close(fd);
+        }
+        sleep_ms(400);
+    }
+    return -1;
+}
+
+static int power_state_rest(const char *host, char *out, size_t outsz){
+    char *b=http_get_auth(host,8001,"/api/v2/",NULL);
+    if(!b) return -1;
+    int ok=json_get_string(b,"PowerState",out,outsz);
+    free(b); return ok?0:-1;
+}
+
+/* tvplay on|off -> idempoten, REST PowerState + WS KEY_POWER (tanpa Python) */
+static int cmd_power(int want_on){
+    if(!safe_arg(TV_HOST)){ fprintf(stderr,"error: IP TV tidak valid: %s\n",TV_HOST?TV_HOST:""); return 1; }
+    char cur[32]={0};
+    if(power_state_rest(TV_HOST,cur,sizeof(cur))!=0){
+        fprintf(stderr,"error: TV %s tidak merespons di port 8001\n",TV_HOST); return 1;
+    }
+    const char *target=want_on?"on":"off";
+    if((strcasecmp(cur,"on")==0)==want_on){
+        if(!g_quiet) printf("power=%s ok (sudah %s)\n",target,target);
+        return 0;
+    }
+    char *tok=read_ws_token();
+    if(!tok || !*tok || !safe_arg(tok)){
+        if(pair_token(TV_HOST)!=0){
+            fprintf(stderr,"error: token WS tidak ditemukan (jalankan pairing di TV)\n");
+            free(tok); return 1;
+        }
+        free(tok); tok=read_token();
+    }
+    if(!tok || !safe_arg(tok)){ fprintf(stderr,"error: token WS tidak valid\n"); free(tok); return 1; }
+    char path[1024];
+    snprintf(path,sizeof(path),"/api/v2/channels/samsung.remote.control?name=U1RCLWFybTY0&token=%s&kus=1",tok);
+    free(tok);
+    int fd=remote_ws_connect(TV_HOST,8002,path);
+    if(fd>=0){
+        char *welcome=ws_recv_text(fd,1500); if(welcome) free(welcome);
+        ws_send_text(fd,"{\"method\":\"ms.remote.control\",\"params\":{\"Cmd\":\"Click\",\"DataOfCmd\":\"KEY_POWER\",\"Option\":\"false\",\"TypeOfRemote\":\"SendRemoteKey\"}}");
+        sleep_ms(400);
+        remote_ws_close(fd);
+    } else if(!g_quiet) fprintf(stderr,"warning: kirim KEY_POWER gagal\n");
+    for(int i=0;i<30;i++){
+        sleep_ms(500);
+        char st[32]={0};
+        if(power_state_rest(TV_HOST,st,sizeof(st))==0 && strcasecmp(st,target)==0){
+            if(!g_quiet) printf("power=%s ok\n",target);
+            return 0;
+        }
+    }
+    fprintf(stderr,"error: state power tidak berubah ke %s\n",target);
+    return 1;
 }
 
 static void utf8_append(char *o, size_t *n, size_t cap, unsigned int cp){
@@ -1261,9 +1541,16 @@ static char *read_token(void){
 static int launch_tizenbrew(void){
     char *tok = read_token();
     if(!tok){ TLOGF("[tvplay] token REST tidak terbaca (%s)\n", TOKEN_PATH); return -1; }
-    char auth[1200]; snprintf(auth,sizeof(auth),"Bearer %s", tok); free(tok);
+    char auth[1200]; snprintf(auth,sizeof(auth),"Bearer %s", tok);
     char path[256]; snprintf(path,sizeof(path),"/api/v2/applications/%s", APP_ID);
     int r = http_post(TV_HOST, 8001, path, auth);
+    if(r==-2){ /* 401: token hangus (mis. duid TV berubah) -> minta pairing lalu retry */
+        if(pair_token(TV_HOST)==0){
+            free(tok); tok=read_token();
+            if(tok){ snprintf(auth,sizeof(auth),"Bearer %s", tok); r=http_post(TV_HOST,8001,path,auth); }
+        }
+    }
+    free(tok);
     if(r==0){ TLOGF("[tvplay] luncurkan TizenBrew (REST)\n"); return 0; }
     TLOGF("[tvplay] gagal luncurkan TizenBrew (http %d)\n", r);
     return -1;
