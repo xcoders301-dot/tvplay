@@ -18,7 +18,7 @@ jobs:
           tar xzf /tmp/openssl.tar.gz -C /tmp
           cd /tmp/openssl-3.3.2
           ./Configure linux-aarch64 --cross-compile-prefix=aarch64-linux-gnu- \
-            no-shared no-tests no-jitter no-comp --prefix=/opt/ossl-arm64
+            no-shared no-tests no-comp --prefix=/opt/ossl-arm64
           make -j4 build_sw
           make install_sw
       - name: build aarch64 static
