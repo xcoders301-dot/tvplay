@@ -1,3 +1,18 @@
+## v1.0.13 — 2026-12-24
+
+- **Auto-sync IP lintas subnet:** `tvconfig.py` kini memverifikasi identitas TV
+  via REST `/api/v2/` (tanpa token) pada subnet kandidat (lokal/gateway/historis/
+  umum) bila `config.env` atau ARP tidak menjawab, lalu memperbarui `TV_HOST`.
+  Mengatasi TV berpindah subnet (mis. `192.168.50.x` → `192.168.52.x`) yang tidak
+  terlihat lewat ARP.
+- **Auto minta token pairing:** `tv_auto.py` + `tvplay-wrapper` memeriksa token
+  REST sebelum perintah yang membutuhkannya; bila 401, otomatis memanggil
+  `tv_pair.py` (coba pairing tanpa token agar popup **Allow / Izinkan** muncul di
+  TV, retry sampai disetujui / `TV_PAIR_WAIT`, default 120 detik) lalu menyimpan
+  token baru ke `/root/opencode/samsung_tv_token.json` dan `TV_TOKEN` di
+  `config.env`, dan melanjutkan perintah. Cooldown 600 detik; paksa `TVPLAY_PAIR=1`.
+- `tvplay.c` tidak berubah (sama dengan v1.0.12); tidak perlu build ulang binary.
+
 ## v1.0.12 — 2026-12-23
 
 - **`vol`/`volume` mendukung nilai relatif** `+N` / `-N` (dan `+`/`-` = ±1),
