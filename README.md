@@ -19,7 +19,10 @@ auto-detect IP lintas subnet, auto minta token pairing, on/off TV, dan volume.
 **TV:**
 - Samsung Tizen dengan **TizenBrew** `xvvl3S1bvH.TizenBrewStandalone` + modul
   **TizenTube** aktif (app YouTube native tidak bisa dikendalikan)
-- MAC `04:CB:01:E7:7E:5A`; TV boleh berada di subnet lain asal terjangkau dari STB
+- MAC `04:CB:01:E7:7E:5A`; **STB & TV wajib satu subnet/L2** agar pairing WSS `:8002`
+  dan REST Bearer bisa mengeluarkan popup Allow (Samsung menolak klien lintas subnet
+  dengan `ms.channel.timeOut` instan tanpa popup, walau Access Notification Always).
+  Auto-detect IP tetap bekerja lintas subnet untuk CDP/UPnP.
 
 IP TV **tidak di-hardcode** dan auto-sync: `env TV_HOST` → `config.env` yang masih
 menjawab → ARP by MAC → discovery REST `/api/v2/` lintas subnet (verifikasi model

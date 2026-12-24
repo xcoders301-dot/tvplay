@@ -10,7 +10,9 @@
   binary memunculkan popup **Allow / Izinkan** di TV, menyimpan token baru ke
   `/root/opencode/samsung_tv_token.json` dan `TV_TOKEN` di `config.env`, lalu
   mengulang perintah. `TV_PAIR_WAIT` (default 120 dtk), cooldown 600 dtk,
-  `TVPLAY_PAIR=1` untuk memaksa.
+  `TVPLAY_PAIR=1` untuk memaksa. **Catatan:** pairing WSS & REST Bearer hanya
+  bekerja bila STB dan TV satu subnet/L2; di subnet lain Samsung menolak instan
+  dengan `ms.channel.timeOut` tanpa popup Allow (CDP tetap lolos lintas subnet).
 - **`on`/`off` langsung di C:** REST `PowerState` + `KEY_POWER` via WSS, tanpa
   `tv_power.py`.
 - Workflow CI membangun OpenSSL 3.3.2 statis arm64 dari source (`no-comp`) lalu
