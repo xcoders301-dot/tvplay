@@ -1,5 +1,0 @@
-#!/bin/sh
-# Pasang sebagai /usr/local/bin/tvplay; binary asli di /usr/local/bin/tvplay.bin.
-# Auto-sinkron IP TV (lintas subnet) + auto minta token pairing bila REST 401,
-# lalu exec binary tvplay (GitHub Actions artifact).
-exec python3 /root/tv/scripts/tv_auto.py "$@"

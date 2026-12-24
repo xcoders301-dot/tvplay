@@ -29,6 +29,7 @@ static const char *PAIR_COOLDOWN_PATH = "/root/tv/data/last_pair_attempt";
 static const char *TV_MAC = "04:cb:01:e7:7e:5a";
 static char *read_token(void);
 static int cmd_power(int want_on);
+static void sleep_ms(int ms);
 static const char *CACHE_PATH = "/root/tv/data/cdp_port";
 static const char *TOKEN_PATH = "/root/opencode/samsung_tv_token.json";
 static const char *APP_ID = "xvvl3S1bvH.TizenBrewStandalone";
