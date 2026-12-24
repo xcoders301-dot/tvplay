@@ -1,3 +1,20 @@
+## v1.0.14 — 2026-12-24
+
+- **Satu binary, tanpa Python:** semua helper (`tvconfig.py`, `tv_pair.py`,
+  `tv_auto.py`, `tv_power.py`, `tvplay-wrapper`) kini diimplementasikan langsung
+  di `tvplay.c`. Cukup pasang satu file `/usr/local/bin/tvplay`.
+- **Auto-sync IP lintas subnet di C:** discovery REST `/api/v2/` paralel pada
+  subnet kandidat + verifikasi model `UA55U8000FKXXD`, memperbarui `TV_HOST` di
+  `config.env` otomatis saat TV berpindah subnet.
+- **Auto pairing WSS di C:** OpenSSL statis untuk `wss://:8002`; bila REST 401,
+  binary memunculkan popup **Allow / Izinkan** di TV, menyimpan token baru ke
+  `/root/opencode/samsung_tv_token.json` dan `TV_TOKEN` di `config.env`, lalu
+  mengulang perintah. `TV_PAIR_WAIT` (default 120 dtk), cooldown 600 dtk,
+  `TVPLAY_PAIR=1` untuk memaksa.
+- **`on`/`off` langsung di C:** REST `PowerState` + `KEY_POWER` via WSS, tanpa
+  `tv_power.py`.
+- Workflow CI menambah `libssl-dev:arm64` dan `-lssl -lcrypto` untuk build statis.
+
 ## v1.0.13 — 2026-12-24
 
 - **Auto-sync IP lintas subnet:** `tvconfig.py` kini memverifikasi identitas TV

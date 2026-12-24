@@ -1,24 +1,19 @@
 # tvplay
 
-Kendali YouTube di Samsung TV (Tizen) dari STB Armbian lewat CDP — tanpa Cast/DIAL
-dan tanpa input UI buta. Bisa juga menyalakan/matikan TV dan mengatur volume.
+Kendali YouTube di Samsung TV (Tizen) dari STB Armbian lewat CDP — tanpa Cast/DIAL,
+tanpa input UI buta, dan **tanpa Python**. Satu binary statis aarch64 sudah mencakup
+auto-detect IP lintas subnet, auto minta token pairing, on/off TV, dan volume.
 
 ## Persyaratan instalasi
 
 **STB (arm64):**
-- Binary `tvplay` statis aarch64 (`/usr/local/bin/tvplay`)
-- `curl` dengan dukungan `--compressed` (pencarian judul + oEmbed)
-- `python3` + modul `websocket` (`websocket-client`, untuk `tvplay on|off`)
-- Binary `tvplay` statis aarch64 (`/usr/local/bin/tvplay.bin`) + wrapper
-  `/usr/local/bin/tvplay` (`tvplay-wrapper`)
-- `curl` dengan dukungan `--compressed` (pencarian judul + oEmbed)
-- `python3` + modul `websocket` (`websocket-client`, untuk `tvplay on|off` & pairing)
-- `/root/tv/scripts/`: `tv_power.py` (on/off), `tvconfig.py` (resolver + auto-sync IP),
-  `tv_pair.py` (pairing token), `tv_auto.py` (pra-eksekusi auto IP & token)
-- `/root/tv/config.env` berisi `TV_HOST` dan `TV_TOKEN` (keduanya auto-diperbarui);
-  fallback token ada di `/root/opencode/samsung_tv_token.json`
+- Binary tunggal `tvplay` statis aarch64 (`/usr/local/bin/tvplay`, sudah termasuk
+  OpenSSL statis untuk pairing WSS)
+- `curl` dengan dukungan `--compressed` (pencarian judul + oEmbed, dipanggil binary)
+- `/root/tv/config.env` (dibuat/b diperbarui otomatis oleh binary) berisi
+  `TV_HOST` dan `TV_TOKEN`; fallback token di `/root/opencode/samsung_tv_token.json`
 - `/root/tv/data/` writable (cache port CDP, `search_cache`, `loop`, lock, cooldown pairing)
-- Akses ke TV: port `8001` (REST), `8002` (WS remote), `9197` (volume UPnP),
+- Akses ke TV: port `8001` (REST + WS), `8002` (WSS remote), `9197` (volume UPnP),
   port CDP acak `30000–50000`; akses internet untuk pencarian YouTube
 
 **TV:**
@@ -26,35 +21,22 @@ dan tanpa input UI buta. Bisa juga menyalakan/matikan TV dan mengatur volume.
   **TizenTube** aktif (app YouTube native tidak bisa dikendalikan)
 - MAC `04:CB:01:E7:7E:5A`; TV boleh berada di subnet lain asal terjangkau dari STB
 
-IP TV **tidak di-hardcode**: `env TV_HOST` → `config.env` yang masih menjawab →
-ARP by MAC → discovery REST `/api/v2/` lintas subnet (verifikasi model
-`UA55U8000FKXXD`), lalu auto-sync `TV_HOST` di `config.env`.
+IP TV **tidak di-hardcode** dan auto-sync: `env TV_HOST` → `config.env` yang masih
+menjawab → ARP by MAC → discovery REST `/api/v2/` lintas subnet (verifikasi model
+`UA55U8000FKXXD`), lalu memperbarui `TV_HOST` di `config.env`.
 
-## Pasang (dengan wrapper auto)
+## Pasang
 
 ```bash
-curl -fL -o /usr/local/bin/tvplay.bin \
-  https://github.com/xcoders301-dot/tvplay/releases/latest/download/tvplay
-chmod 755 /usr/local/bin/tvplay.bin
 curl -fL -o /usr/local/bin/tvplay \
-  https://raw.githubusercontent.com/xcoders301-dot/tvplay/main/tvplay-wrapper
+  https://github.com/xcoders301-dot/tvplay/releases/latest/download/tvplay
 chmod 755 /usr/local/bin/tvplay
-
-mkdir -p /root/tv/scripts
-for f in tv_power.py tvconfig.py tv_pair.py tv_auto.py; do
-  curl -fL -o "/root/tv/scripts/$f" \
-    "https://raw.githubusercontent.com/xcoders301-dot/tvplay/main/$f"
-done
-
 tvplay status
 ```
 
-Tanpa wrapper, binary saja tetap bisa dipanggil langsung sebagai `/usr/local/bin/tvplay.bin`.
-Build manual / CI: `aarch64-linux-gnu-gcc -O2 -Wall -Wextra -s -static -o tvplay tvplay.c`
-atau jalankan workflow GitHub Actions `build-tvplay`.
-
-Build manual / CI: `aarch64-linux-gnu-gcc -O2 -Wall -Wextra -s -static -o tvplay tvplay.c`
-atau jalankan workflow GitHub Actions `build-tvplay`.
+Tidak perlu wrapper ataupun skrip Python lagi. Build manual / CI:
+`aarch64-linux-gnu-gcc -O2 -Wall -Wextra -s -static -o tvplay tvplay.c -lssl -lcrypto`
+atau jalankan workflow GitHub Actions `build-tvplay` (cross OpenSSL statis arm64).
 
 ## Pemakaian
 
@@ -74,16 +56,15 @@ Tambahan: `-q` / `--quiet` menyembunyikan log `[tvplay]`.
 
 - `play` memanggil `window._yttv.Gn.loadVideoById()` di webview (tanpa ketik/klik UI);
   sukses bila `vid` cocok, `t` maju, `paused=false`, `dur > 60`, `hash` berisi `watch`.
-- `on`/`off` baca `PowerState` REST lalu kirim `KEY_POWER` lewat WS `:8002`;
+- `on`/`off` baca `PowerState` REST lalu kirim `KEY_POWER` lewat WSS `:8002`;
   tidak mengirim tombol bila sudah di state target (`KEY_POWERON`/WoL tidak bekerja).
 - Auto-ensure bila port CDP mati, kecuali perintah baca-saja (`status`, `port`, `vol`, `mute`).
-- **Auto IP & auto token (via wrapper):** setiap pemanggilan sinkron IP TV;
-  bila token REST ditolak (401, mis. setelah TV reset/duid berubah), wrapper
-  otomatis menjalankan `tv_pair.py` dan menunggu persetujuan **Allow / Izinkan**
-  di TV (default `TV_PAIR_WAIT=120` detik), lalu menyimpan token baru ke
-  `samsung_tv_token.json` + `config.env` dan melanjutkan perintah.
-  Cooldown 10 menit berlaku agar tidak memunculkan prompt tiap panggil;
-  paksa dengan `TVPLAY_PAIR=1 tvplay play ...`.
+- **Auto token pairing:** bila REST `401` (token hangus, mis. setelah TV reset/duid
+  berubah), binary otomatis membuka WSS `:8002` dan menunggu persetujuan
+  **Allow / Izinkan** di TV (default `TV_PAIR_WAIT=120` detik), menyimpan token
+  baru ke `samsung_tv_token.json` + `config.env`, lalu melanjutkan perintah.
+  Cooldown 600 detik agar tidak memunculkan prompt tiap panggil; paksa dengan
+  `TVPLAY_PAIR=1 tvplay play ...`.
 - Tanpa daemon/watcher; untuk loop pakai `play -r`.
 
 Lihat [`CHANGELOG.md`](CHANGELOG.md) untuk riwayat versi.
