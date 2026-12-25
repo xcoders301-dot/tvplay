@@ -10,7 +10,7 @@ auto-detect IP lintas subnet, auto minta token pairing, on/off TV, dan volume.
 - Binary tunggal `tvplay` statis aarch64 (`/usr/local/bin/tvplay`, sudah termasuk
   OpenSSL statis untuk pairing WSS)
 - `curl` dengan dukungan `--compressed` (pencarian judul + oEmbed, dipanggil binary)
-- `/root/tv/config.env` (dibuat/b diperbarui otomatis oleh binary) berisi
+- `/root/tv/config.env` (dibuat/diperbarui otomatis oleh binary) berisi
   `TV_HOST` dan `TV_TOKEN`; fallback token di `/root/opencode/samsung_tv_token.json`
 - `/root/tv/data/` writable (cache port CDP, `search_cache`, `loop`, lock, cooldown pairing)
 - Akses ke TV: port `8001` (REST + WS), `8002` (WSS remote), `9197` (volume UPnP),
@@ -47,21 +47,26 @@ menautkannya ke `tvplay.c`). Rilis terbaru:
 ```bash
 tvplay play [-r] "<judul|videoId|url>"   # putar (-r = loop)
 tvplay status | pause | resume | stop | next
-tvplay seek <detik> | back [detik] | fwd [detik]
-tvplay repeat [get|on|off]
-tvplay vol [get|0-100|+N|-N] | mute [...]         # UPnP, tanpa CDP
+tvplay seek <+/-detik|detik> | back [detik] | fwd [detik]
+tvplay repeat [get|on|off|toggle]
+tvplay vol [get|0-100|+N|-N] | mute [get|0|1|on|off]   # UPnP, tanpa CDP
 tvplay on | off                          # power standby (idempoten, tanpa CDP)
 tvplay ensure | front | port
 ```
 
-Tambahan: `-q` / `--quiet` menyembunyikan log `[tvplay]`.
+Tambahan: `-q` / `--quiet` menyembunyikan log `[tvplay]`. Perintah `watch` masih ada
+untuk diagnosing, tapi **tidak disarankan** (tanpa daemon/watcher; pakai `play -r`).
 
 ## Perilaku
 
-- `play` memanggil `window._yttv.Gn.loadVideoById()` di webview (tanpa ketik/klik UI);
-  sukses bila `vid` cocok, `t` maju, `paused=false`, `dur > 60`, `hash` berisi `watch`.
+- `play` mencari objek player di `window._yttv` yang memiliki `loadVideoById` +
+  `getVideoData` secara dinamis (dulu `Gn`, sekarang `Mn`; nama minified YouTube TV
+  bisa berubah, `Gn` kini dipakai service internal) lalu memanggil `loadVideoById()`
+  tanpa ketik/klik UI. Sukses bila `vid` cocok, `t` maju, `paused=false`, tidak muted,
+  `dur > 1`, pemutar siap, dan `hash` berisi `watch`.
 - `on`/`off` baca `PowerState` REST lalu kirim `KEY_POWER` lewat WSS `:8002`;
-  tidak mengirim tombol bila sudah di state target (`KEY_POWERON`/WoL tidak bekerja).
+  `standby` (kadang `""` saat transisi) dianggap mati dan tidak mengirim tombol
+  bila sudah di state target (`KEY_POWERON`/WoL tidak bekerja).
 - Auto-ensure bila port CDP mati, kecuali perintah baca-saja (`status`, `port`, `vol`, `mute`).
 - **Auto token pairing:** bila REST `401` (token hangus, mis. setelah TV reset/duid
   berubah), binary otomatis membuka WSS `:8002` dan menunggu persetujuan
