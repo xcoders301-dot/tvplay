@@ -933,6 +933,15 @@ static int power_state_rest(const char *host, char *out, size_t outsz){
     free(b); return ok?0:-1;
 }
 
+/* Samsung REST memakai "standby" (kadang "" saat transisi) untuk kondisi mati,
+   bukan "off". Cocokkan keduanya agar tvplay off tidak error palsu. */
+static int power_matches(const char *st, int want_on){
+    if(!st) return 0;
+    if(want_on) return strcasecmp(st,"on")==0;
+    return st[0]=='\0' || strcasecmp(st,"off")==0 ||
+           strcasecmp(st,"standby")==0 || strcasecmp(st,"poweroff")==0;
+}
+
 /* tvplay on|off -> idempoten, REST PowerState + WS KEY_POWER (tanpa Python) */
 static int cmd_power(int want_on){
     if(!safe_arg(TV_HOST)){ fprintf(stderr,"error: IP TV tidak valid: %s\n",TV_HOST?TV_HOST:""); return 1; }
@@ -941,7 +950,7 @@ static int cmd_power(int want_on){
         fprintf(stderr,"error: TV %s tidak merespons di port 8001\n",TV_HOST); return 1;
     }
     const char *target=want_on?"on":"off";
-    if((strcasecmp(cur,"on")==0)==want_on){
+    if(power_matches(cur,want_on)){
         if(!g_quiet) printf("power=%s ok (sudah %s)\n",target,target);
         return 0;
     }
@@ -964,10 +973,10 @@ static int cmd_power(int want_on){
         sleep_ms(400);
         remote_ws_close(fd);
     } else if(!g_quiet) fprintf(stderr,"warning: kirim KEY_POWER gagal\n");
-    for(int i=0;i<30;i++){
+    for(int i=0;i<40;i++){
         sleep_ms(500);
         char st[32]={0};
-        if(power_state_rest(TV_HOST,st,sizeof(st))==0 && strcasecmp(st,target)==0){
+        if(power_state_rest(TV_HOST,st,sizeof(st))==0 && power_matches(st,want_on)){
             if(!g_quiet) printf("power=%s ok\n",target);
             return 0;
         }
