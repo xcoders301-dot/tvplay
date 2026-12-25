@@ -1,3 +1,11 @@
+## v1.0.16 — 2026-12-25
+
+- **`tvplay off` tidak lagi error palsu:** Samsung REST melaporkan
+  `PowerState="standby"` (kadang `""` saat transisi), bukan `"off"`, dan
+  transisi bisa melebihi 15 detik. Kini `power_matches()` menerima
+  `standby`/`off`/`""` untuk kondisi mati dan window tunggu diperpanjang ke
+  20 detik.
+
 ## v1.0.15 — 2026-12-25
 
 - **Resolver API player dinamis:** YouTube TV mengubah nama modul ter-obfuskasi
