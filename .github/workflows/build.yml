@@ -3,6 +3,11 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    paths:
+      - tvplay.c
+      - .github/workflows/build.yml
+  release:
+    types: [published]
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -33,3 +38,17 @@ jobs:
           name: tvplay-aarch64
           path: tvplay
           if-no-files-found: error
+  release:
+    needs: build
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tvplay-aarch64
+      - name: pasang binary ke release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.event.release.tag_name }}" tvplay --clobber --repo "${GITHUB_REPOSITORY}"
