@@ -1,3 +1,12 @@
+## v1.0.15 — 2026-12-25
+
+- **Resolver API player dinamis:** YouTube TV mengubah nama modul ter-obfuskasi
+  di `window._yttv` (`Gn` -> `Mn`, sementara `Gn` kini objek service internal
+  `{serviceId}`), sehingga `tvplay` gagal dengan `no loadVideoById` / `ensure gagal`.
+  Kini semua pemanggilan mencari objek player yang punya `loadVideoById` +
+  `getVideoData` secara otomatis (tetap kompatibel dengan `Gn` lama), jadi
+  tidak lagi bergantung pada satu nama simbol minified.
+
 ## v1.0.14 — 2026-12-24
 
 - **Satu binary, tanpa Python:** semua helper (`tvconfig.py`, `tv_pair.py`,
