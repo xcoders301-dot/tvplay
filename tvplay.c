@@ -33,6 +33,13 @@ static void sleep_ms(int ms);
 static const char *CACHE_PATH = "/root/tv/data/cdp_port";
 static const char *TOKEN_PATH = "/root/opencode/samsung_tv_token.json";
 static const char *APP_ID = "xvvl3S1bvH.TizenBrewStandalone";
+/* Nama modul player di window._yttv berubah-ubah tiap update bundle YouTube TV
+   (Gn -> Mn, dst.); Gn kini dipakai service internal {serviceId}. Cari objek
+   player yang benar secara dinamis, tetap kompatibel dengan Gn lama. */
+#define PLAYER_JS "(function(){var y=window._yttv;if(!y)return null;" \
+  "if(y.Gn&&typeof y.Gn.loadVideoById==='function')return y.Gn;" \
+  "for(var k in y){var x=y[k];if(x&&typeof x.loadVideoById==='function'&&" \
+  "typeof x.getVideoData==='function')return x;}return null;})()"
 static const char *LAST_VID_PATH = "/root/tv/data/last_vid";
 static const char *LOOP_PATH = "/root/tv/data/loop";
 static const char *LAST_POS_PATH = "/root/tv/data/last_pos";
@@ -1404,7 +1411,7 @@ static int read_state(int fd, pstate *s){
     s->paused=-1; s->loop=-1; s->rs=-1; s->frames=-1; s->muted=-1; s->wt=-1;
     const char *expr =
         "(function(){try{"
-        "var g=window._yttv&&window._yttv.Gn;"
+        "var g=" PLAYER_JS ";"
         "var o={vid:'',t:0,dur:0,paused:null,title:'',vis:(document.visibilityState||''),rs:-1,loop:null,hash:(location.hash||''),muted:null};"
         "var v=document.querySelector('video'); if(v){o.rs=v.readyState;"
         "  try{o.muted=!!v.muted;}catch(e){}"
@@ -1488,7 +1495,7 @@ static void install_back_guard(int fd){
     static const char *js =
         "(function(){if(window.__tvpl)return 'y';"
         "var s=function(){if((location.hash||'').indexOf('watch')>=0)return;"
-        "try{var g=window._yttv&&window._yttv.Gn;"
+        "try{var g=" PLAYER_JS ";"
         "if(g){if(g.pauseVideo)g.pauseVideo();if(g.stopVideo)g.stopVideo();}}catch(e){}"
         "var v=document.querySelectorAll('video');"
         "for(var i=0;i<v.length;i++){try{v[i].pause();}catch(e){}}}"
@@ -1657,7 +1664,7 @@ static int wait_for_player_api(int fd, int timeout_ms){
         double rem=deadline-now_ms();
         int budget=(rem>5000)?5000:(int)rem;
         if(budget<100) break;
-        char *v = eval_value(fd, "(function(){var g=window._yttv&&window._yttv.Gn; return (g&&typeof g.loadVideoById==='function')?'1':'0';})()", budget);
+        char *v = eval_value(fd, "(function(){var g=" PLAYER_JS "; return (g&&typeof g.loadVideoById==='function')?'1':'0';})()", budget);
         int ok = (v && strcmp(v,"1")==0);
         if(v) free(v);
         if(ok) return 1;
@@ -1858,7 +1865,7 @@ static int apply_loop(int fd, int want){
     char expr[768];
     snprintf(expr,sizeof(expr),
         "(function(){try{var want=%s;var now=want;var did=false;"
-        "var g=window._yttv&&window._yttv.Gn;"
+        "var g=" PLAYER_JS ";"
         "if(g&&typeof g.setLoopVideo==='function'){g.setLoopVideo(want);did=true;try{if(typeof g.getLoopVideo==='function') now=!!g.getLoopVideo();}catch(e){}}"
         "var v=document.querySelector('video');"
         "if(v){try{v.loop=want;if(!did) now=!!v.loop;did=true;}catch(e){}}"
@@ -2076,7 +2083,7 @@ static int cmd_play(int *fdp, int *portp, const char *query){
 
     char expr[1024];
     snprintf(expr,sizeof(expr),
-        "(function(){try{var g=window._yttv&&window._yttv.Gn;"
+        "(function(){try{var g=" PLAYER_JS ";"
         "if(!g||typeof g.loadVideoById!=='function') return JSON.stringify({ok:false,err:'no loadVideoById'});"
         "g.loadVideoById({videoId:'%s'}); if(g.playVideo) g.playVideo(); return JSON.stringify({ok:true});"
         "}catch(e){return JSON.stringify({ok:false,err:String(e).slice(0,120)});}})()", id);
@@ -2385,7 +2392,7 @@ static int recover_foreground(int *fdp, int *portp, const char *id, double pos){
     if(pos>1.0) snprintf(suffix,sizeof(suffix),",startSeconds:%.1f", pos);
     char expr[768];
     snprintf(expr,sizeof(expr),
-        "(function(){try{var g=window._yttv&&window._yttv.Gn;if(!g||!g.loadVideoById) return JSON.stringify({ok:false,err:'no player'});"
+        "(function(){try{var g=" PLAYER_JS ";if(!g||!g.loadVideoById) return JSON.stringify({ok:false,err:'no player'});"
         "g.loadVideoById({videoId:'%s'%s}); if(g.playVideo) g.playVideo(); return JSON.stringify({ok:true});"
         "}catch(e){return JSON.stringify({ok:false,err:String(e).slice(0,120)});}})()", id, suffix);
     char *lr=eval_value(*fdp,expr,4000);
@@ -2441,7 +2448,7 @@ static int cmd_ensure(int *fdp){
         if(read_small_file(LAST_VID_PATH,last,sizeof(last)) && looks_like_video_id(last)){
             char expr[768];
             snprintf(expr,sizeof(expr),
-                "(function(){try{var g=window._yttv&&window._yttv.Gn;if(!g||!g.loadVideoById) return JSON.stringify({ok:false,err:'no player'});"
+                "(function(){try{var g=" PLAYER_JS ";if(!g||!g.loadVideoById) return JSON.stringify({ok:false,err:'no player'});"
                 "g.loadVideoById({videoId:'%s'}); return JSON.stringify({ok:true});}catch(e){return JSON.stringify({ok:false,err:String(e).slice(0,120)});}})()", last);
             char *r=eval_value(fd,expr,4000);
             if(r){
@@ -2461,7 +2468,7 @@ static int cmd_ensure(int *fdp){
     }
 
     if(s.paused==1 || s.paused<0){
-        char *r=eval_value(fd,"(function(){try{var g=window._yttv&&window._yttv.Gn;if(g&&g.playVideo) g.playVideo(); return 'ok';}catch(e){return String(e);}})()",3000);
+        char *r=eval_value(fd,"(function(){try{var g=" PLAYER_JS ";if(g&&g.playVideo) g.playVideo(); return 'ok';}catch(e){return String(e);}})()",3000);
         if(r) free(r);
     }
     apply_loop(fd, OPT_LOOP);
@@ -2544,7 +2551,7 @@ static int load_at(int fd, const char *id, double pos){
     if(pos>1.0) snprintf(suffix,sizeof(suffix),",startSeconds:%.1f", pos);
     char expr[768];
     snprintf(expr,sizeof(expr),
-        "(function(){try{var g=window._yttv&&window._yttv.Gn;if(!g||!g.loadVideoById) return JSON.stringify({ok:false,err:'no player'});"
+        "(function(){try{var g=" PLAYER_JS ";if(!g||!g.loadVideoById) return JSON.stringify({ok:false,err:'no player'});"
         "g.loadVideoById({videoId:'%s'%s}); if(g.playVideo) g.playVideo(); return JSON.stringify({ok:true});"
         "}catch(e){return JSON.stringify({ok:false,err:String(e).slice(0,120)});}})()", id, suffix);
     char *r=eval_value(fd,expr,4000);
@@ -3317,7 +3324,7 @@ static int cmd_watch(int *fdp, int *portp, int interval_s){
                 if(st.paused==1 && st.dur>1.0){
                     if(st.rs>=0 && st.rs<3){
                         fprintf(stderr,"[watch] paused saat buffering (rs=%d) -> resume\n", st.rs);
-                        char *rr=eval_value(fd,"(function(){try{var g=window._yttv&&window._yttv.Gn;if(g&&g.playVideo)g.playVideo();return 'ok';}catch(e){return String(e);}})()",3000);
+                        char *rr=eval_value(fd,"(function(){try{var g=" PLAYER_JS ";if(g&&g.playVideo)g.playVideo();return 'ok';}catch(e){return String(e);}})()",3000);
                         if(rr) free(rr);
                         if(try_confirm_play(fd)) sleep_ms(300);
                         skip_prev=1; repairs++;
@@ -3575,7 +3582,7 @@ static int cmd_seek(int fd, int argc, char **argv, int argi, int mode){
     char expr[768];
     if(is_rel){
         snprintf(expr,sizeof(expr),
-            "(function(){try{var g=window._yttv&&window._yttv.Gn;if(!g) return JSON.stringify({ok:false,err:'no player'});"
+            "(function(){try{var g=" PLAYER_JS ";if(!g) return JSON.stringify({ok:false,err:'no player'});"
             "var cur=(typeof g.getCurrentTime==='function')?g.getCurrentTime():0;"
             "var dur=(typeof g.getDuration==='function')?g.getDuration():0;"
             "var target=cur+(%0.3f); if(target<0) target=0; if(dur>0 && target>dur-0.5) target=Math.max(0,dur-0.5);"
@@ -3584,7 +3591,7 @@ static int cmd_seek(int fd, int argc, char **argv, int argi, int mode){
             "}catch(e){return JSON.stringify({ok:false,err:String(e).slice(0,120)});}})()", delta, delta);
     } else {
         snprintf(expr,sizeof(expr),
-            "(function(){try{var g=window._yttv&&window._yttv.Gn;if(!g) return JSON.stringify({ok:false,err:'no player'});"
+            "(function(){try{var g=" PLAYER_JS ";if(!g) return JSON.stringify({ok:false,err:'no player'});"
             "var cur=(typeof g.getCurrentTime==='function')?g.getCurrentTime():0;"
             "var dur=(typeof g.getDuration==='function')?g.getDuration():0;"
             "var target=(%0.3f); if(target<0) target=0; if(dur>0 && target>dur-0.5) target=Math.max(0,dur-0.5);"
@@ -3764,7 +3771,7 @@ int main(int argc, char **argv){
     } else if(!strcmp(cmd,"pause")){
         rc=cmd_simple(fd,
             "(function(){try{"
-            "var g=window._yttv&&window._yttv.Gn;"
+            "var g=" PLAYER_JS ";"
             "if(g&&g.pauseVideo) g.pauseVideo();"
             "var vs=document.querySelectorAll('video'); for(var i=0;i<vs.length;i++){try{vs[i].pause();}catch(e){}}"
             "var v=document.querySelector('video');"
@@ -3775,7 +3782,7 @@ int main(int argc, char **argv){
     } else if(!strcmp(cmd,"resume")){
         rc=cmd_simple(fd,
             "(function(){try{"
-            "var g=window._yttv&&window._yttv.Gn;"
+            "var g=" PLAYER_JS ";"
             "if(g&&g.playVideo) g.playVideo();"
             "var vs=document.querySelectorAll('video'); for(var i=0;i<vs.length;i++){try{if(vs[i].paused) vs[i].play();}catch(e){}}"
             "var v=document.querySelector('video');"
@@ -3787,7 +3794,7 @@ int main(int argc, char **argv){
     } else if(!strcmp(cmd,"stop")){
         rc=cmd_simple(fd,
             "(function(){try{"
-            "var g=window._yttv&&window._yttv.Gn;"
+            "var g=" PLAYER_JS ";"
             "if(g&&g.stopVideo) g.stopVideo(); else if(g&&g.pauseVideo) g.pauseVideo();"
             "var vs=document.querySelectorAll('video'); for(var i=0;i<vs.length;i++){try{vs[i].pause();}catch(e){}}"
             "var v=document.querySelector('video');"
