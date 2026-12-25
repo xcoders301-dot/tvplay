@@ -1,3 +1,8 @@
+# Changelog
+
+> Catatan: entri sebelum v1.0.14 memakai helper Python; sejak v1.0.14 `tvplay`
+> adalah satu binary C statis tanpa Python.
+
 ## v1.0.16 — 2026-12-25
 
 - **`tvplay off` tidak lagi error palsu:** Samsung REST melaporkan
@@ -65,9 +70,7 @@
   `tv_power.py` (REST `PowerState` + WebSocket remote `:8002` `KEY_POWER`,
   token `TV_TOKEN` di `config.env`, fallback `samsung_tv_token.json`),
   menunggu perubahan state sampai 15 detik. Tidak memerlukan CDP.
-- Helper `tv_power.py` ikut disimpan di repo.
-
-# Changelog
+- Helper `tv_power.py` ikut disimpan di repo (dihapus di v1.0.14).
 
 ## v1.0.10 — 2026-12-15
 
@@ -100,7 +103,7 @@
   pemilih hasil lebih baik dihilangkan. `tvplay play "<judul|id|url>"`
   kembali ke perilaku semula: selalu membuka **kartu hasil teratas**
   (kiri-atas), tanpa indeks, scroll khusus, atau fokus Arrow tambahan.
-- `next` / `prev` tetap tersedia; repeat dimatikan saat perpindahan lalu
+- `next` / `prev` tetap tersedia (`prev` kemudian dicabut di v1.0.8); repeat dimatikan saat perpindahan lalu
   dipulihkan seperti sebelumnya.
 
 ### Build
