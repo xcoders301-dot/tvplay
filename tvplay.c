@@ -2485,6 +2485,15 @@ static int cmd_ensure(int *fdp){
     double t1=s.t; sleep_ms(400);
     read_state(fd,&s);
     double delta=s.t-t1;
+    /* cold start / bangun dari minimize: player bisa butuh beberapa ratus ms
+       sebelum posisi mulai maju. Tunggu ekstra sebelum menyatakan OK=false. */
+    if(delta<=0.3 && s.paused==0 && s.dur>1.0 && on_watch(&s)){
+        for(int i=0; i<6 && delta<=0.3; i++){
+            sleep_ms(400);
+            if(read_state(fd,&s)<0) continue;
+            delta=s.t-t1;
+        }
+    }
 
     /* layar hitam + audio: muat ulang video di posisi yang sama, jangan relaunch */
     if(delta>0.15 && s.vid[0]){
