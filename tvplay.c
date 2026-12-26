@@ -3767,12 +3767,23 @@ int main(int argc, char **argv){
         }
     }
 
-    /* play/ensure: pastikan modul YouTube aktif (bisa klik kartu TizenTube) */
+    /* play/ensure: pastikan modul YouTube aktif (bisa klik kartu TizenTube).
+       Cold start TV bisa menolak klik pertama / target page berganti: retry
+       dengan reconnect CDP sebelum menyerah. */
     if(!strcmp(cmd,"play")||!strcmp(cmd,"ensure")||!strcmp(cmd,"watch")||!strcmp(cmd,"next")||!strcmp(cmd,"prev")){
-        if(ensure_youtube_page(&fd)!=0){
+        int yt_ok=0;
+        for(int attempt=0; attempt<2; attempt++){
+            if(attempt>0){
+                TLOGF("[tvplay] ensure halaman YouTube retry 1/1...\n");
+                if(reconnect_cdp(&fd,&port)!=0) break;
+            }
+            if(ensure_youtube_page(&fd)==0){ yt_ok=1; break; }
+        }
+        if(!yt_ok){
             fprintf(stderr,"error: gagal memastikan halaman YouTube aktif\n");
             if(!strcmp(cmd,"watch")) watch_pid_clear(getpid());
-            close(fd); return 1;
+            if(fd>=0) close(fd);
+            return 1;
         }
     }
 
