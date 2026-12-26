@@ -3730,16 +3730,25 @@ int main(int argc, char **argv){
         int cached=get_port();
         if(cached<=0 || !port_alive(cached)){
             TLOGF("[tvplay] port CDP mati -> ensure dulu, lalu lanjut %s\n", cmd);
-            int erc=cmd_ensure(&fd);
-            if(fd<0){
-                fprintf(stderr,"error: ensure gagal, perintah dibatalkan (rc=%d)\n", erc);
-                if(!strcmp(cmd,"watch")) watch_pid_clear(getpid());
-                return 1;
+            int erc=1;
+            for(int attempt=0; attempt<3; attempt++){
+                if(attempt>0){
+                    TLOGF("[tvplay] ensure preflight retry %d/2...\n", attempt);
+                    if(fd>=0){ close(fd); fd=-1; }
+                    sleep_ms(800);
+                }
+                erc=cmd_ensure(&fd);
+                if(fd>=0) break; /* fd valid: lanjut (rc bisa 4=state belum ok, tapi koneksi ada) */
             }
-            port=get_port();
-            if(port<=0) port=cached;
-            g_port=port;
-            if(getenv("TVPLAY_DEBUG")) TLOGF("[tvplay] ensure preflight rc=%d, lanjut %s (port=%d)\n", erc, cmd, port);
+            if(fd<0){
+                /* fallback: coba jalur connect_cdp biasa (auto_launch) daripada gagal total */
+                TLOGF("[tvplay] ensure preflight gagal (rc=%d), fallback connect_cdp biasa\n", erc);
+            } else {
+                port=get_port();
+                if(port<=0) port=cached;
+                g_port=port;
+                if(getenv("TVPLAY_DEBUG")) TLOGF("[tvplay] ensure preflight rc=%d, lanjut %s (port=%d)\n", erc, cmd, port);
+            }
         }
     }
 
